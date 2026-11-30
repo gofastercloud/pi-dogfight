@@ -12,6 +12,16 @@ import {
 import { PostPipeline } from './post/PostPipeline';
 import { AudioEngine } from './audio/AudioEngine';
 import { FighterHUD } from './ui/FighterHUD';
+import {
+  PerfProfiler,
+  SegmentSummary,
+  SEC_AUDIO,
+  SEC_CHOREO,
+  SEC_ENV,
+  SEC_VFX,
+  SEC_HUD,
+  SEC_OTHER,
+} from './debug/PerfProfiler';
 
 export interface DogfightCanvasStats {
   meanLuminance: number;
@@ -58,6 +68,24 @@ export interface DogfightDebugApi extends DogfightDebugState {
   seek(t: number): void;
   setCamera(mode: CameraMode): void;
   sampleCanvasStats(): DogfightCanvasStats;
+  setDrsMode(mode: DrsMode): void;
+  /** Long-window profiler capture (see src/debug/PerfProfiler.ts). */
+  startCapture(label: string): void;
+  stopCapture(): SegmentSummary | null;
+  getCaptureSummaries(): SegmentSummary[];
+  getCapture(includeFrames?: boolean): unknown;
+  clearCaptures(): void;
+  setPerfOverlay(visible: boolean): void;
+  setSyncGpu(enabled: boolean): void;
+  /** Profiling A/B: hide a VFX layer (puffs, sparks, debris, cores, flares, fireball, shockRings, shockDome, trails, bloom). */
+  setVfxLayer(layer: string, visible: boolean): boolean;
+  /** Profiling A/B: puff overdraw guards (near-camera fade radii, on-screen size cap; capEnd <= 0 disables). */
+  setPuffGuards(nearFade: boolean, nearInner: number, nearOuter: number, capStart: number, capEnd: number): void;
+  /** Profiling A/B: offscreen smoke 'auto' (default: only while explosion smoke is alive), 'on' or 'off'. */
+  setSmokeMode(mode: 'auto' | 'on' | 'off'): void;
+  /** Profiling A/B: offscreen smoke resolution scale (default 0.5). */
+  setSmokeScale(scale: number): void;
+  readonly timerQueryAvailable: boolean;
 }
 
 declare global {
@@ -137,7 +165,9 @@ async function bootstrap(): Promise<void> {
   // ------------------------------------------------------------------
   const initialWidth = Math.max(1, window.innerWidth);
   const initialHeight = Math.max(1, window.innerHeight);
-  const initialDpr = getNativeDpr();
+  // DRS starts AUTO at its floor and climbs only while there is headroom. Starting at native
+  // meant five or six resolution step-downs (each a 40 ms+ dropped frame) in the first seconds.
+  const initialDpr = getMinAutoDpr(getNativeDpr());
 
   const renderer = new THREE.WebGLRenderer({
     canvas,
@@ -149,6 +179,8 @@ async function bootstrap(): Promise<void> {
   renderer.toneMapping = THREE.NoToneMapping; // ACES applied in our custom final shader pass
   renderer.outputColorSpace = THREE.SRGBColorSpace;
   renderer.info.autoReset = false; // Manually reset once per composed frame for accurate multi-pass telemetry
+  const profiler = new PerfProfiler(renderer);
+  if (new URLSearchParams(window.location.search).has('perf')) profiler.toggleOverlay(true);
 
   const scene = new THREE.Scene();
   scene.fog = new THREE.FogExp2(0x281c28, 0.00018);
@@ -168,6 +200,7 @@ async function bootstrap(): Promise<void> {
   const vfx = new BayhemVFX(scene);
   const post = new PostPipeline(renderer, scene, camera);
   post.setSize(initialWidth, initialHeight);
+  post.attachSmoke(vfx.particles.puffMesh);
   const audio = new AudioEngine();
   const hud = new FighterHUD(hudCanvas);
 
@@ -246,6 +279,10 @@ async function bootstrap(): Promise<void> {
   let drsSampleCount = 0;
   let drsCooldownUntilSec = 0;
   let drsGoodWindows = 0;
+  // Highest DPR AUTO may climb back to. Each step-down lowers it to the level it fell to, so DRS
+  // stops stepping up in quiet stretches only to step down again at the next explosion: every
+  // step reallocates the post targets and drops a frame. Reset on viewport or DRS mode change.
+  let drsCeilingDpr = Number.POSITIVE_INFINITY;
   let lastPerfText = '';
 
   const updatePerfReadout = (force = false) => {
@@ -324,6 +361,7 @@ async function bootstrap(): Promise<void> {
         const nextDpr = quantiseDpr(appliedDpr - DRS_STEP_DOWN, minDpr, nativeDpr);
         if (Math.abs(nextDpr - appliedDpr) >= 0.04) {
           applyViewportResolution(window.innerWidth, window.innerHeight, nextDpr);
+          drsCeilingDpr = Math.min(drsCeilingDpr, nextDpr);
           drsCooldownUntilSec = nowSec + DRS_DOWN_COOLDOWN_SEC;
         }
       }
@@ -331,7 +369,7 @@ async function bootstrap(): Promise<void> {
       drsGoodWindows++;
       if (drsGoodWindows >= DRS_UP_REQUIRED_WINDOWS && appliedDpr < nativeDpr - 0.01) {
         const nextDpr = quantiseDpr(appliedDpr + DRS_STEP_UP, minDpr, nativeDpr);
-        if (Math.abs(nextDpr - appliedDpr) >= 0.04) {
+        if (nextDpr <= drsCeilingDpr + 0.001 && Math.abs(nextDpr - appliedDpr) >= 0.04) {
           applyViewportResolution(window.innerWidth, window.innerHeight, nextDpr);
           drsGoodWindows = 0;
           drsCooldownUntilSec = nowSec + DRS_UP_COOLDOWN_SEC;
@@ -360,10 +398,25 @@ async function bootstrap(): Promise<void> {
     padPointLights.push(pad);
   }
 
+  // Lights beyond TARGET_POINT_LIGHTS are switched off for the frame (explosion lights first,
+  // then the nearest afterburner lights win), so a kill flash on top of six live fighters
+  // can't push NUM_POINT_LIGHTS to 7 and relink every lit material mid-explosion.
+  const lightCandidates: { light: THREE.PointLight; score: number }[] = [];
+  const lightWorldPos = new THREE.Vector3();
+  // Lights must count on every camera layer. HalfResSmokePass renders puffs (layer 1) and the
+  // overlay (layer 2) in their own render() calls; with lights on layer 0 only, those passes
+  // see zero lights, which is a different program key than compileAsync warmed, so the first
+  // explosion would link fresh programs mid-flight.
+  scene.traverse((obj) => {
+    if ((obj as THREE.Light).isLight) obj.layers.enableAll();
+  });
+
   const syncConstantPointLightCount = () => {
-    let activeCount = 0;
+    lightCandidates.length = 0;
     for (let i = 0; i < scenePointLights.length; i++) {
-      let cur: THREE.Object3D | null = scenePointLights[i];
+      const light = scenePointLights[i];
+      light.visible = true;
+      let cur: THREE.Object3D | null = light.parent;
       let vis = true;
       while (cur) {
         if (!cur.visible) {
@@ -372,9 +425,21 @@ async function bootstrap(): Promise<void> {
         }
         cur = cur.parent;
       }
-      if (vis) activeCount++;
+      if (!vis) continue;
+      light.getWorldPosition(lightWorldPos);
+      const dist = lightWorldPos.distanceTo(camera.position);
+      // Explosion flashes (long range) outrank afterburner glow (48 m range).
+      const score = light.distance > 200 ? dist - 1e9 : dist;
+      lightCandidates.push({ light, score });
     }
-    const neededPads = Math.max(0, TARGET_POINT_LIGHTS - activeCount);
+    if (lightCandidates.length > TARGET_POINT_LIGHTS) {
+      lightCandidates.sort((a, b) => a.score - b.score);
+      for (let i = TARGET_POINT_LIGHTS; i < lightCandidates.length; i++) {
+        lightCandidates[i].light.visible = false;
+      }
+    }
+    const activeCount = Math.min(lightCandidates.length, TARGET_POINT_LIGHTS);
+    const neededPads = TARGET_POINT_LIGHTS - activeCount;
     for (let i = 0; i < padPointLights.length; i++) {
       padPointLights[i].visible = i < neededPads;
     }
@@ -382,8 +447,13 @@ async function bootstrap(): Promise<void> {
 
   const renderPostFrame = () => {
     syncConstantPointLightCount();
+    // Keep half-res smoke on for the whole life of any explosion: the supernova's puffs stay
+    // under the large-puff threshold but still stack enough overdraw to miss 60 fps forward.
+    post.smokePass.update(vfx.particles.hasLargeSmoke || vfx.activeExplosionCount > 0);
     renderer.info.reset();
+    profiler.beginRender();
     post.render();
+    profiler.endRender();
   };
 
   const syncTimelineDom = (sec: number, force = false) => {
@@ -471,8 +541,11 @@ async function bootstrap(): Promise<void> {
   const toggleDrsMode = () => {
     drsMode = drsMode === 'auto' ? 'native' : 'auto';
     syncDrsButton();
+    drsCeilingDpr = Number.POSITIVE_INFINITY;
     if (drsMode === 'native') {
       applyViewportResolution(window.innerWidth, window.innerHeight, getNativeDpr());
+    } else {
+      applyViewportResolution(window.innerWidth, window.innerHeight, getMinAutoDpr(getNativeDpr()));
     }
     resetDrsWindow(0.4);
     updatePerfReadout(true);
@@ -678,6 +751,8 @@ async function bootstrap(): Promise<void> {
     else if (keyLower === 'h') toggleHud();
     else if (keyLower === 'm') toggleMute();
     else if (keyLower === 'q') toggleDrsMode();
+    else if (keyLower === 'p') profiler.toggleOverlay();
+    else if (keyLower === 'k') profiler.toggleRecording(camMode);
     else if (keyLower === 'r') void startDemoFrom(0);
     else if (keyLower === 'l') {
       if (userTripOverride === null || userTripOverride < 1.2) {
@@ -717,6 +792,7 @@ async function bootstrap(): Promise<void> {
     const nativeDpr = getNativeDpr();
     const minDpr = getMinAutoDpr(nativeDpr);
     const nextDpr = drsMode === 'native' ? nativeDpr : quantiseDpr(appliedDpr, minDpr, nativeDpr);
+    if (w !== appliedWidth || h !== appliedHeight) drsCeilingDpr = Number.POSITIVE_INFINITY;
     applyViewportResolution(w, h, nextDpr);
     resetDrsWindow(0.6);
   });
@@ -758,6 +834,7 @@ async function bootstrap(): Promise<void> {
     }
 
     const simDt = advanceSim ? dt * choreography.timeScale : 0;
+    profiler.lap(SEC_CHOREO);
 
     // Pass Viper-1 world position & pre-allocated forward vector for sea-spray wake
     const heroPos = choreography.hero.group.position;
@@ -797,7 +874,9 @@ async function bootstrap(): Promise<void> {
       env.rimLight.intensity += audioBass * 0.35 + audioBeat * 0.55;
     }
 
+    profiler.lap(SEC_ENV);
     vfx.update(simDt, realTime, camera, reactiveTrip, choreography.speedIntensity);
+    profiler.lap(SEC_VFX);
 
     // Fog smoothly tracks storm & chromatic overdrive
     const fog = scene.fog as THREE.FogExp2;
@@ -820,6 +899,7 @@ async function bootstrap(): Promise<void> {
     }
     renderPostFrame();
     renderHudNow(realTime, tripIntensity);
+    profiler.lap(SEC_HUD);
   };
 
   let pixelReadBuf: Uint8Array | null = null;
@@ -1001,6 +1081,32 @@ async function bootstrap(): Promise<void> {
       setCameraMode(mode);
     },
     sampleCanvasStats,
+    setDrsMode(mode: DrsMode) {
+      if (mode !== drsMode) toggleDrsMode();
+    },
+    startCapture: (label: string) => profiler.startCapture(String(label)),
+    stopCapture: () => profiler.stopCapture(),
+    getCaptureSummaries: () => profiler.getSummaries(),
+    getCapture: (includeFrames = false) => profiler.getCapture(includeFrames),
+    clearCaptures: () => profiler.clearCaptures(),
+    setPerfOverlay: (visible: boolean) => profiler.toggleOverlay(Boolean(visible)),
+    setSyncGpu: (enabled: boolean) => {
+      profiler.syncGpu = Boolean(enabled);
+    },
+    setVfxLayer: (layer: string, visible: boolean) => {
+      if (layer === 'bloom') {
+        post.bloomPass.enabled = Boolean(visible);
+        return true;
+      }
+      return vfx.setDebugLayerVisible(String(layer), Boolean(visible));
+    },
+    setPuffGuards: (nearFade: boolean, nearInner: number, nearOuter: number, capStart: number, capEnd: number) =>
+      vfx.particles.setPuffOverdrawGuards(Boolean(nearFade), Number(nearInner), Number(nearOuter), Number(capStart), Number(capEnd)),
+    setSmokeMode: (mode: 'auto' | 'on' | 'off') => {
+      post.smokePass.mode = mode === 'on' || mode === 'off' ? mode : 'auto';
+    },
+    setSmokeScale: (scale: number) => post.smokePass.setResolutionScale(Number(scale)),
+    timerQueryAvailable: profiler.timerQueryAvailable,
   });
 
   // ------------------------------------------------------------------
@@ -1043,7 +1149,12 @@ async function bootstrap(): Promise<void> {
     );
     vfx.update(0.016, 0, camera, warmupState.tripIntensity, 0.3);
     post.update(0, warmupState.tripIntensity, 0, 0.2);
+    // Render the warm-up frame through the offscreen smoke path too, so its composite
+    // program is linked before the first kill instead of hitching on it.
+    const prevSmokeMode = post.smokePass.mode;
+    post.smokePass.mode = 'on';
     renderPostFrame();
+    post.smokePass.mode = prevSmokeMode;
   }
 
   Object.defineProperty(window, '__DOGFIGHT_DEBUG__', {
@@ -1052,6 +1163,16 @@ async function bootstrap(): Promise<void> {
     configurable: false,
     enumerable: true,
   });
+
+  const frameCtx = { camMode: 'auto', cameraTag: '', simTime: 0, dpr: 1, activeExplosions: 0 };
+  const endProfiledFrame = () => {
+    frameCtx.camMode = camMode;
+    frameCtx.cameraTag = choreography.activeCameraTag;
+    frameCtx.simTime = choreography.currentTime;
+    frameCtx.dpr = appliedDpr;
+    frameCtx.activeExplosions = vfx.activeExplosionCount;
+    profiler.endFrame(frameCtx);
+  };
 
   let lastNow = -1;
   let fpsAccum = 0;
@@ -1075,6 +1196,7 @@ async function bootstrap(): Promise<void> {
     }
     lastNow = now;
     const realTime = now / 1000;
+    profiler.beginFrame(frameMs);
 
     // Adaptive Dynamic Resolution Scaler (hysteresis-guarded, zero allocations)
     updateDrs(frameMs, realTime);
@@ -1109,11 +1231,14 @@ async function bootstrap(): Promise<void> {
       vfx.update(rawDt, realTime, camera, tripIntensity, 0.3);
       post.update(realTime, tripIntensity, 0, 0.2);
       renderPostFrame();
+      endProfiledFrame();
       return;
     }
 
     // Update real-time FFT audio analysis (zero heap allocations) before rendering frame
+    profiler.lap(SEC_OTHER);
     audio.updateAnalysis(rawDt, isPlaying && !isScrubbing);
+    profiler.lap(SEC_AUDIO);
 
     applySceneFrame(rawDt, realTime, isPlaying && !isScrubbing, false);
 
@@ -1133,6 +1258,7 @@ async function bootstrap(): Promise<void> {
       audio.stopMusicAndEngine();
       finaleOverlay.classList.remove('hidden');
     }
+    endProfiledFrame();
   };
 
   requestAnimationFrame(animate);

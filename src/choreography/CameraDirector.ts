@@ -96,6 +96,19 @@ export class CameraDirector {
   private readonly smoothLook = new THREE.Vector3(0, 42, -100);
   private readonly smoothUp = new THREE.Vector3(0, 1, 0);
 
+  // Follow anchor (the hero, or the featured missile on missile-cam shots). The smoothed
+  // camera and look points are carried rigidly with the anchor each frame and only the
+  // framing offset is damped. Damping world positions directly makes the camera trail a
+  // ~90-180 m/s target by v/k metres, and that lag changes with every frame-time
+  // wobble, which reads as judder even at a high, steady average frame rate.
+  private lastAnchor: THREE.Vector3 | null = null;
+  private readonly lastAnchorPos = new THREE.Vector3();
+  private readonly _anchorDelta = new THREE.Vector3();
+  // Last frame's targets, so damping can treat each target as moving linearly over the frame.
+  private readonly prevDesiredPos = new THREE.Vector3();
+  private readonly prevDesiredLook = new THREE.Vector3();
+  private readonly _vel = new THREE.Vector3();
+
   // Pre-allocated scratch vectors (zero per-frame heap allocations)
   private readonly _desiredPos = new THREE.Vector3();
   private readonly _desiredLook = new THREE.Vector3();
@@ -110,6 +123,7 @@ export class CameraDirector {
 
   public reset(): void {
     this.lastShotCutId = '';
+    this.lastAnchor = null;
     this.smoothUp.set(0, 1, 0);
   }
 
@@ -120,6 +134,7 @@ export class CameraDirector {
     if (mode === 'orbit') {
       this.activeCameraTag = 'FREE ORBIT';
       this.lastShotCutId = 'orbit';
+      this.lastAnchor = null;
       this.smoothUp.set(0, 1, 0);
       camera.up.set(0, 1, 0);
       return;
@@ -128,7 +143,8 @@ export class CameraDirector {
     const hero = ctx.hero;
     const heroPos = hero.group.position;
     const heroQ = hero.group.quaternion;
-    const safeDt = Math.max(ctx.dt, 0.008);
+    // Real frame time drives the damping (no floor: a floor makes short frames over-damp).
+    const safeDt = THREE.MathUtils.clamp(ctx.dt, 0, 0.1);
     const t = ctx.time;
     const realTime = ctx.realTime;
 
@@ -142,6 +158,7 @@ export class CameraDirector {
     let hardCutId: string = mode;
     let isCockpitShot = false;
     let shakeScale = 1.0;
+    let anchor: THREE.Vector3 = heroPos;
 
     if (mode === 'cockpit') {
       // 2 COCKPIT: unobstructed forward canopy view with jet-aligned roll horizon
@@ -333,6 +350,7 @@ export class CameraDirector {
           if (this._mSide.lengthSq() < 1e-4) this._mSide.set(1, 0, 0);
           else this._mSide.normalize();
 
+          anchor = fm.pos;
           desiredPos
             .copy(fm.pos)
             .addScaledVector(this._mDir, -13.5)
@@ -402,6 +420,7 @@ export class CameraDirector {
           if (this._mSide.lengthSq() < 1e-4) this._mSide.set(1, 0, 0);
           else this._mSide.normalize();
 
+          anchor = fm.pos;
           desiredPos
             .copy(fm.pos)
             .addScaledVector(this._mDir, -23.0)
@@ -484,18 +503,35 @@ export class CameraDirector {
       this.smoothPos.copy(desiredPos);
       this.smoothLook.copy(desiredLook);
       this.smoothUp.copy(desiredUp);
+      this.prevDesiredPos.copy(desiredPos);
+      this.prevDesiredLook.copy(desiredLook);
     } else if (isCockpitShot) {
       // Rigid cockpit lock prevents canopy near-plane clipping during extreme high-G rolls
       this.smoothPos.copy(desiredPos);
       this.smoothLook.copy(desiredLook);
       this.smoothUp.copy(desiredUp);
     } else {
-      const alpha = 1 - Math.exp(-followRate * safeDt);
-      this.smoothPos.lerp(desiredPos, alpha);
-      this.smoothLook.lerp(desiredLook, alpha);
-      this.smoothUp.lerp(desiredUp, Math.min(1, safeDt * 12)).normalize();
+      // Carry the smoothed points rigidly with the anchor, then damp only the framing offset.
+      // Skip the carry if the anchor changed (hero <-> missile) or teleported (pooled missile
+      // slot reused), so the camera eases across instead of jumping.
+      if (anchor === this.lastAnchor) {
+        this._anchorDelta.subVectors(anchor, this.lastAnchorPos);
+        if (this._anchorDelta.lengthSq() < 60 * 60) {
+          this.smoothPos.add(this._anchorDelta);
+          this.smoothLook.add(this._anchorDelta);
+          this.prevDesiredPos.add(this._anchorDelta);
+          this.prevDesiredLook.add(this._anchorDelta);
+        }
+      }
+      this.dampTowardMovingTarget(this.smoothPos, this.prevDesiredPos, desiredPos, followRate, safeDt);
+      this.dampTowardMovingTarget(this.smoothLook, this.prevDesiredLook, desiredLook, followRate, safeDt);
+      this.smoothUp.lerp(desiredUp, 1 - Math.exp(-12 * safeDt)).normalize();
       this.enforceGeometryClearance(this.smoothPos, heroPos);
     }
+    this.lastAnchor = anchor;
+    this.lastAnchorPos.copy(anchor);
+    this.prevDesiredPos.copy(desiredPos);
+    this.prevDesiredLook.copy(desiredLook);
 
     // Exact upright reset whenever target up is world-up so non-cockpit modes never drift
     if (desiredUp.y > 0.9999 && Math.abs(desiredUp.x) < 1e-4 && Math.abs(desiredUp.z) < 1e-4) {
@@ -528,8 +564,29 @@ export class CameraDirector {
     );
     camera.fov = isCut
       ? dynamicFov
-      : THREE.MathUtils.lerp(camera.fov, dynamicFov, Math.min(1, safeDt * 6.5));
+      : THREE.MathUtils.lerp(camera.fov, dynamicFov, 1 - Math.exp(-6.5 * safeDt));
     camera.updateProjectionMatrix();
+  }
+
+  /**
+   * Exact solution of dx/dt = k(target - x) over one frame, with the target moving in a
+   * straight line from `prevTarget` to `target`. Unlike a plain `lerp(target, 1 - e^-kdt)`,
+   * the trailing distance (v/k) does not depend on the frame time, so uneven frame pacing
+   * no longer nudges the framing back and forth.
+   */
+  private dampTowardMovingTarget(
+    current: THREE.Vector3,
+    prevTarget: THREE.Vector3,
+    target: THREE.Vector3,
+    rate: number,
+    dt: number,
+  ): void {
+    if (dt <= 1e-5) return;
+    const decay = Math.exp(-rate * dt);
+    // vel/k: how far an exponential follower trails a target moving at constant velocity
+    const lead = this._vel.subVectors(target, prevTarget).divideScalar(dt * rate);
+    // x' = T1 - v/k + (x - T0 + v/k) e^-k dt
+    current.sub(prevTarget).add(lead).multiplyScalar(decay).add(target).sub(lead);
   }
 
   private computeCockpitView(
