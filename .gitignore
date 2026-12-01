@@ -8,3 +8,4 @@ playwright-report/
 .agency/
 .worktrees/
 perf-captures/
+.claude/launch.json

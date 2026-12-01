@@ -1,6 +1,6 @@
 # Handoff: 60 fps P99 demo goal (2026-12-01)
 
-State: everything is uncommitted on `main` (the agent sandbox can't write .git).
+State: `perf/demo-60fps` (`73d7f9b`) landed onto `main` via Spec `#37` (`#38`).
 
 ## Done
 - `src/debug/PerfProfiler.ts`: overlay (`?perf` or P key), K to record a segment, EXPORT button.
