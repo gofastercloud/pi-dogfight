@@ -51,6 +51,7 @@ export interface CameraDirectorContext {
   cameraShake: number;
   speedIntensity: number;
   shockImpact: number;
+  heroAoA?: number;
 }
 
 // Sea-stack canyon placements matching WorldEnvironment.ts [x, z, sx, sy]
@@ -121,10 +122,18 @@ export class CameraDirector {
   private readonly _mDir = new THREE.Vector3();
   private readonly _mSide = new THREE.Vector3();
 
+  // Subtle cockpit G-load & afterburner head-lag (jet-local space, zero allocations)
+  private cockpitLagY = 0;
+  private cockpitLagZ = 0;
+  private cockpitLagPitch = 0;
+
   public reset(): void {
     this.lastShotCutId = '';
     this.lastAnchor = null;
     this.smoothUp.set(0, 1, 0);
+    this.cockpitLagY = 0;
+    this.cockpitLagZ = 0;
+    this.cockpitLagPitch = 0;
   }
 
   public update(ctx: CameraDirectorContext, camera: THREE.PerspectiveCamera): void {
@@ -162,6 +171,7 @@ export class CameraDirector {
 
     if (mode === 'cockpit') {
       // 2 COCKPIT: unobstructed forward canopy view with jet-aligned roll horizon
+      this.updateCockpitHeadLag(ctx, safeDt, ctx.forceSnap || this.lastShotCutId !== 'cockpit');
       this.computeCockpitView(hero, desiredPos, desiredLook, desiredUp);
       targetFov = 74;
       hardCutId = 'cockpit';
@@ -276,6 +286,7 @@ export class CameraDirector {
         // SHOT 5: Unobstructed cockpit HUD gunsight pass on WRAITH-2
         hardCutId = DIRECTOR_SHOTS[4].id;
         this.activeCameraTag = DIRECTOR_SHOTS[4].tag;
+        this.updateCockpitHeadLag(ctx, safeDt, ctx.forceSnap || this.lastShotCutId !== hardCutId);
         this.computeCockpitView(hero, desiredPos, desiredLook, desiredUp);
         targetFov = 68;
         isCockpitShot = true;
@@ -596,6 +607,30 @@ export class CameraDirector {
     current.sub(prevTarget).add(lead).multiplyScalar(decay).add(target).sub(lead);
   }
 
+  private updateCockpitHeadLag(ctx: CameraDirectorContext, dt: number, snap: boolean): void {
+    const rawG = typeof ctx.hero.gForce === 'number' ? ctx.hero.gForce : 1.0;
+    const gExcess = THREE.MathUtils.clamp((rawG - 1.0) / 8.0, 0, 1);
+    const speedNorm = THREE.MathUtils.clamp(ctx.speedIntensity, 0, 1.2);
+    const aoa = THREE.MathUtils.clamp(ctx.heroAoA ?? 0, -0.3, 1.0);
+
+    // Subtle pilot seat compression under positive G and headrest push-back under afterburner
+    const targetY = -gExcess * 0.085;
+    const targetZ = speedNorm * 0.055;
+    const targetPitch = -gExcess * 0.025 + aoa * 0.035;
+
+    if (snap || dt <= 1e-5) {
+      this.cockpitLagY = targetY;
+      this.cockpitLagZ = targetZ;
+      this.cockpitLagPitch = targetPitch;
+      return;
+    }
+
+    const alpha = 1 - Math.exp(-9.0 * dt);
+    this.cockpitLagY = THREE.MathUtils.lerp(this.cockpitLagY, targetY, alpha);
+    this.cockpitLagZ = THREE.MathUtils.lerp(this.cockpitLagZ, targetZ, alpha);
+    this.cockpitLagPitch = THREE.MathUtils.lerp(this.cockpitLagPitch, targetPitch, alpha);
+  }
+
   private computeCockpitView(
     hero: FighterJet,
     outPos: THREE.Vector3,
@@ -604,11 +639,16 @@ export class CameraDirector {
   ): void {
     hero.group.updateMatrixWorld(true);
     hero.cockpitAnchor.getWorldPosition(outPos);
-    // Subtle canopy sill clearance in jet-local space (guarantees > near=0.8 clearance in all manoeuvres)
-    this._auxA.set(0, 0.12, -0.18).applyQuaternion(hero.group.quaternion);
+    // Subtle canopy sill clearance + G-load head-lag in jet-local space (guarantees > near=0.8 clearance)
+    this._auxA
+      .set(0, 0.12 + this.cockpitLagY, -0.18 + this.cockpitLagZ)
+      .applyQuaternion(hero.group.quaternion);
     outPos.add(this._auxA);
 
-    outLook.set(0, -0.02, -180).applyQuaternion(hero.group.quaternion).add(outPos);
+    outLook
+      .set(0, -0.02 + Math.sin(this.cockpitLagPitch) * 180, -180)
+      .applyQuaternion(hero.group.quaternion)
+      .add(outPos);
     outUp.set(0, 1, 0).applyQuaternion(hero.group.quaternion).normalize();
   }
 
