@@ -30,6 +30,30 @@
         <div class="radio-text" id="radio-text"></div>
       </div>
 
+      <!-- Pilot Override Compact Control-Hint Pill (visible only in Pilot Mode) -->
+      <div id="pilot-hint-pill" class="pilot-hint-pill hidden" role="status" aria-live="polite">
+        <span class="pilot-pill-status">
+          <span class="pilot-pill-dot"></span>
+          PILOT OVERRIDE
+        </span>
+        <span class="pilot-pill-sep" aria-hidden="true"></span>
+        <span id="pilot-score-readout" class="pilot-pill-score">0 KILLS · 0 PTS</span>
+        <span class="pilot-pill-sep pilot-pill-desktop" aria-hidden="true"></span>
+        <span class="pilot-pill-keys">
+          <span class="pilot-pill-desktop"><kbd>WASD</kbd>/<kbd>MOUSE</kbd> Steer</span>
+          <span class="pilot-pill-desktop"><kbd>SHIFT</kbd>/<kbd>CTRL</kbd> Thrust</span>
+          <span><kbd>LMB</kbd>/<kbd>SPACE</kbd> Vulcan</span>
+          <span><kbd>RMB</kbd>/<kbd>E</kbd> AIM-9X</span>
+          <span><kbd>X</kbd> Flares</span>
+          <span><kbd>F</kbd> Director</span>
+        </span>
+      </div>
+
+      <!-- Restrained Pilot Kill-Feed Toast -->
+      <div id="kill-feed" class="kill-feed hidden" role="status" aria-live="polite">
+        <span id="kill-feed-text" class="kill-feed-text"></span>
+      </div>
+
       <!-- Pre-Launch Title Overlay -->
       <div id="launch-overlay" class="launch-overlay">
         <div class="launch-card">
@@ -50,6 +74,7 @@
           <div class="launch-status" id="launch-status">Initialising PBR shaders &amp; audio engine...</div>
           <div class="launch-hints">
             <span><strong>SPACE</strong> Play/Pause</span>
+            <span><strong>F</strong> Pilot Override</span>
             <span><strong>1–5</strong> Cameras</span>
             <span><strong>H</strong> HUD</span>
             <span><strong>L</strong> LSD Overdrive</span>
@@ -85,6 +110,14 @@
           </div>
           <button id="btn-mute" class="dock-btn" title="Mute (M)">🔊</button>
           <button id="btn-hud" class="dock-btn active" title="Toggle HUD (H)">HUD</button>
+          <button
+            id="btn-pilot"
+            class="dock-btn pilot-btn"
+            title="Toggle Pilot Override 6-DOF Flight (F)"
+            aria-pressed="false"
+          >
+            FLY [F]
+          </button>
         </div>
 
         <div class="dock-row dock-row-secondary">
