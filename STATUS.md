@@ -4,7 +4,8 @@
 **Latest Spec:** #37 — 60fps Perf Polish, Shake Dial-Back, Vertical Seam Fix & Hygiene (COMPLETE, PRs #42–#45)
 **Previous Specs:** #21 — 120 FPS WebGL2 Overhaul (7/7, PRs #29–#35) · #3 — 4× Photorealistic Overhaul (8/8, PRs #12–#19)
 **Repo:** `gofastercloud/pi-dogfight` (`public`, `autonomous`)
-**Verify:** `make verify && make bench` (all green on integrated `main`)
+**Harness:** `groundhog-agency` Spec #117 (`claude`, `antigravity`, `codex` — `ok: no drift`; `.ws/` CoW workspaces excluded; 0 extra worktrees/branches; 0 open issues/PRs)
+**Verify:** `make verify` (tsc, vite build, camera-smoothness, visual — all green) · `make bench` (green on `main`)
 
 ## Merged (Spec #37: 4 / 4 — Backlog Drained)
 - #38 -> PR #42 — Land `perf/demo-60fps` onto `main`, gitignore `.claude/launch.json`, close `#3` & `#21`, delete `perf/demo-60fps`
