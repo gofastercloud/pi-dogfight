@@ -271,6 +271,7 @@ const CLOUD_PASS_FRAG = /* glsl */ `
   uniform float uFrameIndex;
   uniform float uHistoryReset;
   uniform float uFlashDelta;
+  uniform vec2 uCloudTexelSize;
 
   const float PI = 3.14159265;
   const int CLOUD_STEPS = 20;
@@ -506,7 +507,7 @@ const CLOUD_PASS_FRAG = /* glsl */ `
 
     vec4 currCloud = vec4(clamp(accumLight, 0.0, 18.0), clamp(transmittance, 0.0, 1.0));
 
-    // 4-frame temporal reprojection with camera-cut history reset & flash responsiveness
+    // 4-frame temporal reprojection with 3x3 neighbourhood variance clamping, camera-cut reset & flash responsiveness
     vec4 finalCloud = currCloud;
     if (uHistoryReset < 0.5) {
       float reprojDist = weightSum > 1e-3 ? (weightedDist / max(weightSum, 1e-4)) : 3200.0;
@@ -522,13 +523,48 @@ const CLOUD_PASS_FRAG = /* glsl */ `
             !isinf(histSample.r) && !isinf(histSample.g) && !isinf(histSample.b) && !isinf(histSample.a);
 
           if (histFinite) {
+            // 3x3 neighbourhood variance clamping (eliminates ghosting & 1-frame cut pops)
+            vec2 halfTex = uCloudTexelSize * 0.5;
+            vec2 uvMin = halfTex;
+            vec2 uvMax = vec2(1.0) - halfTex;
+            vec4 m1 = currCloud;
+            vec4 m2 = currCloud * currCloud;
+            float validCount = 1.0;
+
+            for (int oy = -1; oy <= 1; oy++) {
+              for (int ox = -1; ox <= 1; ox++) {
+                vec2 tapUv = clamp(prevUv + vec2(float(ox), float(oy)) * uCloudTexelSize, uvMin, uvMax);
+                vec4 tap = texture(uPrevCloudTex, tapUv);
+                bool tapOk =
+                  !isnan(tap.r) && !isnan(tap.g) && !isnan(tap.b) && !isnan(tap.a) &&
+                  !isinf(tap.r) && !isinf(tap.g) && !isinf(tap.b) && !isinf(tap.a);
+                if (tapOk) {
+                  m1 += tap;
+                  m2 += tap * tap;
+                  validCount += 1.0;
+                }
+              }
+            }
+
+            vec4 mean = m1 / max(validCount, 1.0);
+            vec4 variance = max(m2 / max(validCount, 1.0) - mean * mean, vec4(0.0));
+            vec4 sigma = sqrt(variance);
+
             float motion = length(prevUv - vUv);
+            // Tighter variance box under rapid camera motion so moving silhouettes never trail
+            float gamma = mix(1.22, 0.70, smoothstep(0.012, 0.11, motion));
+            vec4 clampCenter = mix(currCloud, mean, 0.25 * (1.0 - smoothstep(0.015, 0.09, motion)));
+            vec4 boxPad = vec4(0.035, 0.035, 0.035, 0.028);
+            vec4 boxMin = max(clampCenter - sigma * gamma - boxPad, vec4(0.0));
+            vec4 boxMax = clampCenter + sigma * gamma + boxPad;
+            vec4 clampedHist = clamp(histSample, boxMin, boxMax);
+
             float motionAtten = 1.0 - smoothstep(0.015, 0.14, motion) * 0.45;
             float flashAtten = clamp(1.0 - uFlashDelta * 1.8, 0.0, 1.0);
-            float transDiff = abs(histSample.a - currCloud.a);
-            float disocclusionAtten = 1.0 - smoothstep(0.22, 0.65, transDiff) * 0.55;
+            float transDiff = abs(clampedHist.a - currCloud.a);
+            float disocclusionAtten = 1.0 - smoothstep(0.20, 0.60, transDiff) * 0.58;
             float histWeight = clamp(0.75 * motionAtten * flashAtten * disocclusionAtten, 0.0, 0.75);
-            finalCloud = mix(currCloud, histSample, histWeight);
+            finalCloud = mix(currCloud, clampedHist, histWeight);
           }
         }
       }
@@ -563,6 +599,7 @@ const SKY_COMPOSITE_FRAG = /* glsl */ `
   uniform sampler2D uCloudTex;
   uniform vec2 uViewportSize;
   uniform vec2 uCloudTexelSize;
+  uniform vec3 uSunScreenPos; // xy: sun screen UV, z: 1.0 if in front of camera else 0.0
 
   uniform vec3 uSunDir;
   uniform float uTime;
@@ -722,10 +759,10 @@ const SKY_COMPOSITE_FRAG = /* glsl */ `
     }
 
     // ------------------------------------------------------------------
-    // 3. RADIAL VOLUMETRIC CREPUSCULAR GOD-RAY SHAFTS FROM TWIN ECLIPSE SUN
+    // 3. RADIAL VOLUMETRIC CREPUSCULAR GOD-RAY SHAFTS (CLOUD-SHADOWED)
     // ------------------------------------------------------------------
-    float sunRayMask = pow(max(sunDot, 1e-4), 6.0);
-    float twinRayMask = pow(max(twinDot, 1e-4), 9.0) * 0.45;
+    float sunRayMask = pow(max(sunDot, 1e-4), 5.5);
+    float twinRayMask = pow(max(twinDot, 1e-4), 8.5) * 0.46;
     if (sunRayMask + twinRayMask > 0.015 && dir.y > -0.05) {
       vec3 rayAxis = safeNormalize(cross(sunDir, vec3(0.0, 1.0, 0.0)));
       vec3 rayUp = safeNormalize(cross(rayAxis, sunDir));
@@ -734,19 +771,48 @@ const SKY_COMPOSITE_FRAG = /* glsl */ `
       float radialAngle = atan(sunPlane.y, safePX);
       float radialDist = length(sunPlane);
 
-      float shaft1 = sin(radialAngle * 13.0 + uTime * 0.22) * 0.5 + 0.5;
-      float shaft2 = sin(radialAngle * 21.0 - uTime * 0.30 + 1.4) * 0.5 + 0.5;
-      float gapNoise = noise2(vec2(radialAngle * 4.2, radialDist * 2.6 - uTime * 0.08));
-      float shafts = pow(max(shaft1 * 0.55 + shaft2 * 0.45, 1e-4), 3.4) * (0.35 + 0.65 * gapNoise);
+      // Animated wind-drifted cloud-shadow bands carving dark occlusions between sunlit shafts
+      float shaft1 = sin(radialAngle * 13.0 + uTime * 0.24) * 0.5 + 0.5;
+      float shaft2 = sin(radialAngle * 23.0 - uTime * 0.34 + 1.4) * 0.5 + 0.5;
+      float shadowDrift = fbm2(vec2(radialAngle * 3.1 + uTime * 0.065, radialDist * 2.4 - uTime * 0.095));
+      float gapNoise = noise2(vec2(radialAngle * 5.4 - uTime * 0.08, radialDist * 3.0 - uTime * 0.11));
+      float procShadow = smoothstep(0.26, 0.78, shadowDrift * 0.65 + gapNoise * 0.35);
+      float shafts = pow(max(shaft1 * 0.54 + shaft2 * 0.46, 1e-4), 3.0) * (0.24 + 0.76 * procShadow);
 
-      float edgePeek = 0.26 + 0.74 * (1.0 - abs(cloudTransmittance * 2.0 - 1.0));
+      // Screen-space radial cloud-transmittance march toward projected sun for real cloud shadows
+      float radialCloudOcc = 1.0;
+      if (uSunScreenPos.z > 0.5) {
+        vec2 screenUvRay = gl_FragCoord.xy / max(uViewportSize, vec2(1.0));
+        vec2 toSun = uSunScreenPos.xy - screenUvRay;
+        float toSunLen = length(toSun);
+        vec2 marchVec = toSunLen > 1e-4 ? toSun * min(1.0, 0.38 / toSunLen) : vec2(0.0);
+        vec2 halfTex = uCloudTexelSize * 0.5;
+        vec2 uvLo = halfTex;
+        vec2 uvHi = vec2(1.0) - halfTex;
+        float visSum = 0.0;
+        float decay = 1.0;
+        float wTotal = 0.0;
+        for (int s = 1; s <= 5; s++) {
+          float fracStep = float(s) * 0.2;
+          vec2 tapUv = clamp(screenUvRay + marchVec * fracStep, uvLo, uvHi);
+          float transTap = clamp(texture(uCloudTex, tapUv).a, 0.0, 1.0);
+          // Highlight bright cloud-edge breaks while deepening thick cloud shadows
+          visSum += transTap * decay;
+          wTotal += decay;
+          decay *= 0.82;
+        }
+        float avgVis = visSum / max(wTotal, 1e-4);
+        radialCloudOcc = 0.22 + 0.78 * smoothstep(0.12, 0.88, avgVis);
+      }
+
+      float edgePeek = 0.28 + 0.72 * (1.0 - abs(cloudTransmittance * 2.0 - 1.0));
       float elevFade = smoothstep(-0.04, 0.14, dir.y);
 
-      vec3 amberShaft = vec3(1.25, 0.66, 0.26);
-      vec3 auroraShaft = hsv2rgb(vec3(fract(radialAngle * 0.16 + 0.78 - uTime * 0.10), 0.90, 0.92)) * 1.15;
+      vec3 amberShaft = vec3(1.32, 0.68, 0.26);
+      vec3 auroraShaft = hsv2rgb(vec3(fract(radialAngle * 0.16 + 0.78 - uTime * 0.10), 0.90, 0.92)) * 1.18;
       vec3 shaftCol = mix(amberShaft, auroraShaft, clamp(uTrip * 0.92, 0.0, 1.0));
 
-      float shaftPower = (sunRayMask * 0.38 + twinRayMask * 0.26) * shafts * edgePeek * elevFade * (1.0 - storm01 * 0.25);
+      float shaftPower = (sunRayMask * 0.44 + twinRayMask * 0.28) * shafts * radialCloudOcc * edgePeek * elevFade * (1.0 - storm01 * 0.22);
       col += shaftCol * shaftPower;
     }
 
@@ -790,12 +856,30 @@ const GODRAY_SHAFT_FRAG = /* glsl */ `
   uniform float uOpacity;
   uniform float uTrip;
   uniform float uPhase;
+  uniform vec3 uSunDir;
   uniform vec3 uColorPrimary;
   uniform vec3 uColorSecondary;
 
   vec3 safeNormalize(vec3 v) {
     float len = length(v);
     return len > 1e-5 ? v / len : vec3(0.0, 1.0, 0.0);
+  }
+
+  float hash21(vec2 p) {
+    vec3 p3 = fract(vec3(p.xyx) * 0.1031);
+    p3 += dot(p3, p3.yzx + 33.33);
+    return fract((p3.x + p3.y) * p3.z);
+  }
+
+  float noise2(vec2 p) {
+    vec2 i = floor(p);
+    vec2 f = fract(p);
+    f = f * f * (3.0 - 2.0 * f);
+    float a = hash21(i);
+    float b = hash21(i + vec2(1.0, 0.0));
+    float c = hash21(i + vec2(0.0, 1.0));
+    float d = hash21(i + vec2(1.0, 1.0));
+    return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
   }
 
   void main() {
@@ -813,15 +897,23 @@ const GODRAY_SHAFT_FRAG = /* glsl */ `
     float camDist = length(cameraPosition - vWorldPos);
     float nearFade = smoothstep(140.0, 440.0, camDist);
 
+    // Animated cloud-shadowed shafts drifting across the sunbeam cross-section
+    float shadowA = noise2(vec2(vUv.x * 6.5 + uTime * 0.14 + uPhase, vUv.y * 1.4 - uTime * 0.06));
+    float shadowB = noise2(vec2(vUv.x * 13.0 - uTime * 0.21 + uPhase * 1.9, vUv.y * 2.8 - uTime * 0.11));
+    float cloudShadow = smoothstep(0.24, 0.78, shadowA * 0.62 + shadowB * 0.38);
+
     // Sculpted drifting light striations along the beam
-    float curtain = 0.65 + 0.35 * sin(vUv.x * 18.84955 + uTime * 0.55 + uPhase);
-    float mist = 0.78 + 0.22 * sin(vUv.y * 12.0 - uTime * 0.42 + uPhase * 1.7);
+    float curtain = 0.55 + 0.45 * sin(vUv.x * 18.84955 + uTime * 0.55 + uPhase);
+    float mist = 0.76 + 0.24 * sin(vUv.y * 12.0 - uTime * 0.42 + uPhase * 1.7);
+
+    // Forward Mie scatter boost when looking toward the sun through the shaft
+    float mieBoost = 0.78 + 0.52 * pow(max(dot(-V, safeNormalize(uSunDir)), 1e-4), 3.0);
 
     float colourBlend = clamp(0.5 + 0.5 * sin(vUv.x * 6.28318 + vUv.y * 3.0 - uTime * 0.45 + uPhase), 0.0, 1.0);
-    vec3 beamCol = max(mix(uColorPrimary, uColorSecondary, clamp(colourBlend * uTrip, 0.0, 1.0)), vec3(0.0));
+    vec3 beamCol = max(mix(uColorPrimary, uColorSecondary, clamp(colourBlend * uTrip, 0.0, 1.0)), vec3(0.0)) * mieBoost;
 
-    float alpha = edgeFade * verticalFade * nearFade * curtain * mist * uOpacity;
-    gl_FragColor = vec4(beamCol, clamp(alpha, 0.0, 0.42));
+    float alpha = edgeFade * verticalFade * nearFade * curtain * mist * (0.28 + 0.72 * cloudShadow) * uOpacity;
+    gl_FragColor = vec4(beamCol, clamp(alpha, 0.0, 0.44));
   }
 `;
 
@@ -908,6 +1000,7 @@ export class SkyAndClouds {
   private prevLightning = 0;
   private currExplosionFlash = 0;
   private prevExplosionFlash = 0;
+  private prevProjY = 0;
 
   private lightningTimer = 0.2;
   private nextClusterIdx = 0;
@@ -920,7 +1013,9 @@ export class SkyAndClouds {
   private readonly _prevCameraFwd = new THREE.Vector3(0, 0, -1);
   private readonly _currCameraFwd = new THREE.Vector3(0, 0, -1);
   private readonly _prevViewProj = new THREE.Matrix4();
+  private readonly _currViewProj = new THREE.Matrix4();
   private readonly _currInvProj = new THREE.Matrix4();
+  private readonly _sunProjVec = new THREE.Vector4();
   private readonly _rayColPrimary = new THREE.Color();
   private readonly _rayColSecondary = new THREE.Color();
   private readonly _boltHaloCol = new THREE.Color();
@@ -997,6 +1092,7 @@ export class SkyAndClouds {
         uFrameIndex: { value: 0 },
         uHistoryReset: { value: 1 },
         uFlashDelta: { value: 0 },
+        uCloudTexelSize: { value: new THREE.Vector2(1 / this.halfWidth, 1 / this.halfHeight) },
       },
     });
 
@@ -1020,6 +1116,7 @@ export class SkyAndClouds {
         uCloudTex: { value: this.cloudRTs[0].texture },
         uViewportSize: { value: new THREE.Vector2(this.halfWidth * 2, this.halfHeight * 2) },
         uCloudTexelSize: { value: new THREE.Vector2(1 / this.halfWidth, 1 / this.halfHeight) },
+        uSunScreenPos: { value: new THREE.Vector3(0.5, 0.5, 0.0) },
         uSunDir: { value: this.sunDirection.clone() },
         uTime: { value: 0 },
         uStorm: { value: 0 },
@@ -1105,17 +1202,21 @@ export class SkyAndClouds {
       !this.hasPrevFrame ||
       this.currTime < this.prevCloudTime - 1e-4 ||
       Math.abs(this.currTime - this.prevCloudTime) > 0.5;
+    const currProjY = camera.projectionMatrix.elements[5];
+    const projJump = this.hasPrevFrame && Math.abs(currProjY - this.prevProjY) > 0.08;
     const shouldReset =
       !this.hasPrevFrame ||
       resized ||
       cameraDelta > CAMERA_CUT_RESET_DISTANCE ||
       fwdDot < 0.72 ||
-      timeJump;
+      timeJump ||
+      projJump;
 
     const readRT = this.cloudRTs[1 - this.writeIdx];
     const writeRT = this.cloudRTs[this.writeIdx];
 
     this._currInvProj.copy(camera.projectionMatrix).invert();
+    this._currViewProj.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse);
 
     const cloudUniforms = this.cloudQuadMat.uniforms;
     cloudUniforms.uPrevCloudTex.value = readRT.texture;
@@ -1123,6 +1224,7 @@ export class SkyAndClouds {
     (cloudUniforms.uCamWorldMatrix.value as THREE.Matrix4).copy(camera.matrixWorld);
     (cloudUniforms.uPrevViewProj.value as THREE.Matrix4).copy(this._prevViewProj);
     (cloudUniforms.uCameraPos.value as THREE.Vector3).copy(this._currCameraPos);
+    (cloudUniforms.uCloudTexelSize.value as THREE.Vector2).set(1 / targetHalfW, 1 / targetHalfH);
     cloudUniforms.uFrameIndex.value = this.frameIndex;
     cloudUniforms.uHistoryReset.value = shouldReset ? 1.0 : 0.0;
     cloudUniforms.uFlashDelta.value =
@@ -1140,6 +1242,26 @@ export class SkyAndClouds {
     renderer.shadowMap.autoUpdate = prevShadowAutoUpdate;
     renderer.xr.enabled = prevXrEnabled;
 
+    // Project distant sun position to screen UV for cloud-shadowed crepuscular god-ray march
+    this._sunProjVec.set(
+      this._currCameraPos.x + this.sunDirection.x * 10000,
+      this._currCameraPos.y + this.sunDirection.y * 10000,
+      this._currCameraPos.z + this.sunDirection.z * 10000,
+      1.0,
+    );
+    this._sunProjVec.applyMatrix4(this._currViewProj);
+    const sunScreenUniform = this.skyMat.uniforms.uSunScreenPos.value as THREE.Vector3;
+    if (this._sunProjVec.w > 1e-4) {
+      const invW = 1.0 / this._sunProjVec.w;
+      sunScreenUniform.set(
+        this._sunProjVec.x * invW * 0.5 + 0.5,
+        this._sunProjVec.y * invW * 0.5 + 0.5,
+        1.0,
+      );
+    } else {
+      sunScreenUniform.set(0.5, 0.5, 0.0);
+    }
+
     // Bind freshly updated half-res cloud texture to the early-Z sky dome composite shader
     this.skyMat.uniforms.uCloudTex.value = writeRT.texture;
     (this.skyMat.uniforms.uViewportSize.value as THREE.Vector2).set(safeFbW, safeFbH);
@@ -1148,9 +1270,10 @@ export class SkyAndClouds {
     // Advance 4-frame temporal phase and save current camera matrices for next frame's reprojection
     this.writeIdx = 1 - this.writeIdx;
     this.frameIndex = (this.frameIndex + 1) & 3;
-    this._prevViewProj.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse);
+    this._prevViewProj.copy(this._currViewProj);
     this._prevCameraPos.copy(this._currCameraPos);
     this._prevCameraFwd.copy(this._currCameraFwd);
+    this.prevProjY = currProjY;
     this.prevCloudTime = this.currTime;
     this.prevLightning = this.lightningFlash;
     this.prevExplosionFlash = this.currExplosionFlash;
@@ -1202,6 +1325,7 @@ export class SkyAndClouds {
           uOpacity: { value: 0.085 },
           uTrip: { value: 0 },
           uPhase: { value: i * 1.17 },
+          uSunDir: { value: this.sunDirection.clone() },
           uColorPrimary: { value: new THREE.Color(1.0, 0.56, 0.20) },
           uColorSecondary: { value: new THREE.Color(0.28, 0.85, 1.22) },
         },

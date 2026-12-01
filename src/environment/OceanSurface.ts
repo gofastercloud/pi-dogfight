@@ -307,11 +307,20 @@ const OCEAN_FRAG = /* glsl */ `
     vec3 zenithCol = mix(zenithCalm, zenithStorm, storm);
     vec3 sky = mix(zenithCol, horizonCol, horizonCurve);
 
-    // Reflected solar glow & twin-sun companion sheen
+    // Reflected solar glow, eclipse corona rim & twin-sun companion sheen
     float sunDot = max(dot(R, L), 0.0);
-    float mieGlow = pow(max(sunDot, 1e-4), 10.0) * 0.65 + pow(max(sunDot, 1e-4), 64.0) * 1.1;
-    vec3 sunTint = mix(vec3(1.25, 0.65, 0.28), vec3(1.15, 0.34, 0.92), clamp(trip * 0.55, 0.0, 1.0));
-    sky += sunTint * mieGlow * (1.0 - storm * 0.35);
+    vec3 twinL = safeNormalize(L + vec3(0.11, 0.06, -0.05));
+    float twinDot = max(dot(R, twinL), 0.0);
+
+    float mieGlow = pow(max(sunDot, 1e-4), 10.0) * 0.68 + pow(max(sunDot, 1e-4), 64.0) * 1.18;
+    float eclipseAmt = smoothstep(0.18, 0.85, trip);
+    float eclipseRim = smoothstep(0.975, 0.994, sunDot) * (1.0 - smoothstep(0.994, 0.999, sunDot));
+    float eclipseCore = smoothstep(0.993, 0.9985, sunDot) * eclipseAmt;
+
+    vec3 sunTint = mix(vec3(1.28, 0.66, 0.28), vec3(1.18, 0.36, 0.94), clamp(trip * 0.55, 0.0, 1.0));
+    sky += sunTint * mieGlow * (1.0 - storm * 0.35) * (1.0 - eclipseCore * 0.72);
+    sky += mix(vec3(1.45, 0.64, 0.26), vec3(1.48, 0.34, 1.38), clamp(trip, 0.0, 1.0)) * eclipseRim * (0.55 + eclipseAmt * 1.45);
+    sky += mix(vec3(1.05, 0.48, 0.18), vec3(0.32, 0.88, 1.45), clamp(trip, 0.0, 1.0)) * pow(max(twinDot, 1e-4), 48.0) * 0.55;
 
     // Subtle reflected cloud-deck silhouette bands (distance-culled past mid-far haze)
     if (reflDetail > 0.002) {
@@ -344,12 +353,14 @@ const OCEAN_FRAG = /* glsl */ `
     // Base analytical Gerstner wave normal
     vec3 geoN = safeNormalize(vWaveNormal);
 
-    // Dual-octave capillary detail normals (wind-advected, branch-culled beyond mid-distance)
+    // Dual-octave capillary detail normals + dual-scrolling procedural micro-ripple perturbation
     float detailFade = 1.0 - smoothstep(320.0, 2600.0, dist);
     float microFade = 1.0 - smoothstep(120.0, 1250.0, dist);
+    float rippleFade = 1.0 - smoothstep(60.0, 720.0, dist);
     float stormChop = 1.0 + uStorm * 0.45;
 
     float cap1Val = 0.5;
+    float rippleEnergy = 0.0;
     vec2 capGrad = vec2(0.0);
     if (detailFade > 0.002) {
       vec2 capUv1 = vWorldPos.xz * 0.085 + vec2(uTime * 0.52, -uTime * 0.38);
@@ -360,34 +371,58 @@ const OCEAN_FRAG = /* glsl */ `
       if (microFade > 0.002) {
         vec2 capUv2 = vWorldPos.xz * 0.235 + vec2(-uTime * 0.74, uTime * 0.61);
         vec3 cap2 = noise2DGrad(capUv2);
-        capGrad += cap2.yz * (0.12 * microFade * stormChop);
+        capGrad += cap2.yz * (0.13 * microFade * stormChop);
+
+        // Dual-scrolling cross-wind micro-ripple layers for crisp close/mid specular glints
+        if (rippleFade > 0.002) {
+          mat2 rotA = mat2(0.866025, 0.5, -0.5, 0.866025);
+          mat2 rotB = mat2(0.766044, -0.642788, 0.642788, 0.766044);
+          vec2 ripUvA = (rotA * vWorldPos.xz) * 0.46 + vec2(uTime * 1.18, -uTime * 0.84);
+          vec2 ripUvB = (rotB * vWorldPos.xz) * 0.74 + vec2(-uTime * 1.42, -uTime * 0.96);
+          vec3 ripA = noise2DGrad(ripUvA);
+          vec3 ripB = noise2DGrad(ripUvB);
+          // Rotate analytical gradients back into world XZ frame
+          vec2 gradA = vec2(rotA[0].x * ripA.y + rotA[0].y * ripA.z, rotA[1].x * ripA.y + rotA[1].y * ripA.z);
+          vec2 gradB = vec2(rotB[0].x * ripB.y + rotB[0].y * ripB.z, rotB[1].x * ripB.y + rotB[1].y * ripB.z);
+          float ripStrength = rippleFade * (0.85 + uStorm * 0.35);
+          capGrad += (gradA * 0.095 + gradB * 0.068) * ripStrength;
+          rippleEnergy = clamp(length(gradA + gradB) * 0.45 * ripStrength, 0.0, 1.0);
+        }
       }
     }
 
-    // Extra fine surface chop disturbance inside the jet wake
+    // Extra fine surface chop disturbance & frothy cellular jet-wash wake beneath low-flying jets
     float fineWakeFoam = 0.0;
+    float wakeWashGlow = 0.0;
     if (uJetWakeStrength > 0.004) {
       vec2 jetFwd = length(uJetFwdXZ) > 1e-4 ? normalize(uJetFwdXZ) : vec2(0.0, -1.0);
       vec2 jetRight = vec2(-jetFwd.y, jetFwd.x);
       vec2 rel = vWorldPos.xz - uJetPos.xz;
       float along = dot(rel, -jetFwd);
       float across = abs(dot(rel, jetRight));
-      float alongEnv = smoothstep(-20.0, 8.0, along) * (1.0 - smoothstep(120.0, 420.0, along));
+      float alongEnv = smoothstep(-22.0, 8.0, along) * (1.0 - smoothstep(130.0, 460.0, along));
       if (alongEnv > 0.002) {
-        float halfW = 5.5 + max(along, 0.0) * 0.105;
+        float halfW = 5.5 + max(along, 0.0) * 0.112;
         float normAcross = across / max(halfW, 1.0);
-        if (normAcross < 2.5) {
+        if (normAcross < 2.6) {
           float wakeLod = 1.0 - smoothstep(900.0, 2200.0, dist);
-          float turb = fbmFoamLod(vec2(along * 0.08 - uTime * 2.8, across * 0.14), wakeLod);
-          float centreStreak = exp(-(normAcross * normAcross) * 2.2) * (0.55 + 0.75 * turb);
+          float turb = fbmFoamLod(vec2(along * 0.085 - uTime * 3.1, across * 0.15), wakeLod);
+          float froth = fbmFoamLod(vec2(along * 0.21 - uTime * 4.4, across * 0.32 + turb * 1.4), wakeLod);
+          float centreStreak = exp(-(normAcross * normAcross) * 2.0) * (0.58 + 0.82 * turb);
           float armArg = normAcross - 1.0;
-          float twinArms = exp(-(armArg * armArg) * 10.5) * (0.65 + 0.65 * turb);
-          fineWakeFoam = clamp((centreStreak + twinArms) * alongEnv * uJetWakeStrength, 0.0, 1.25);
+          float twinArms = exp(-(armArg * armArg) * 9.5) * (0.68 + 0.72 * froth);
+          float outerSprayArg = normAcross - 1.48;
+          float outerWisps = exp(-(outerSprayArg * outerSprayArg) * 12.0) * smoothstep(0.32, 0.82, froth) * 0.55;
+          fineWakeFoam = clamp((centreStreak + twinArms + outerWisps) * alongEnv * uJetWakeStrength, 0.0, 1.35);
+
+          // Warm afterburner downwash glint immediately beneath/behind the jet
+          float burnerEnv = smoothstep(-14.0, 4.0, along) * (1.0 - smoothstep(18.0, 78.0, along));
+          wakeWashGlow = exp(-(normAcross * normAcross) * 3.2) * burnerEnv * uJetWakeStrength * (0.65 + 0.35 * froth);
 
           // High-frequency turbulent jet-wash normal perturbation
           if (detailFade > 0.002) {
-            vec3 wakeCap = noise2DGrad(vec2(along * 0.24 - uTime * 4.5, across * 0.34));
-            capGrad += wakeCap.yz * (0.36 * fineWakeFoam * detailFade);
+            vec3 wakeCap = noise2DGrad(vec2(along * 0.26 - uTime * 4.8, across * 0.38));
+            capGrad += wakeCap.yz * (0.44 * fineWakeFoam * detailFade);
           }
         }
       }
@@ -424,12 +459,16 @@ const OCEAN_FRAG = /* glsl */ `
 
     vec3 waterBody = mix(abyssalCol, scatterTeal, clamp(beerTrans.g * 0.62, 0.0, 0.72));
 
-    // Backlit translucent jade-turquoise glow through peaked Gerstner crests
-    vec3 sssDir = safeNormalize(-L + N * 0.48);
+    // Backlit translucent jade-teal subsurface scatter through peaked Gerstner crests
+    vec3 sssDir = safeNormalize(-L + N * 0.46);
     float sssForward = pow(max(dot(V, sssDir), 1e-4), 3.0);
-    float crestThin = smoothstep(0.6, 6.2, vWaveHeight) * (0.45 + 0.55 * vCrestFold);
-    vec3 sssCol = mix(vec3(0.06, 0.48, 0.46), vec3(0.12, 0.56, 0.74), clamp(uTrip * 0.5, 0.0, 0.6));
-    waterBody += sssCol * (0.22 + sssForward * 1.45) * crestThin * (1.0 - uStorm * 0.42);
+    float sssGrazing = pow(max(1.0 - ndotv, 1e-4), 2.2) * (0.35 + 0.65 * max(dot(N, L), 0.0));
+    float crestThin = smoothstep(0.45, 5.8, vWaveHeight) * (0.42 + 0.58 * vCrestFold);
+    float crestPeak = smoothstep(2.2, 6.8, vWaveHeight);
+    vec3 sssTeal = mix(vec3(0.03, 0.56, 0.52), vec3(0.08, 0.64, 0.80), clamp(uTrip * 0.55, 0.0, 0.65));
+    vec3 sssDeepEmerald = vec3(0.015, 0.36, 0.38);
+    vec3 sssCol = mix(sssDeepEmerald, sssTeal, clamp(crestPeak + sssForward * 0.5, 0.0, 1.0));
+    waterBody += sssCol * (0.28 + sssForward * 1.65 + sssGrazing * 0.42) * crestThin * (1.0 - uStorm * 0.38);
 
     // ------------------------------------------------------------------
     // 2. SCHLICK FRESNEL SKY & LIQUID-CHROME REFLECTIONS
@@ -458,28 +497,31 @@ const OCEAN_FRAG = /* glsl */ `
     vec3 col = mix(waterBody, skyReflect, clamp(fresnel * 0.94 + 0.04, 0.0, 0.98));
 
     // ------------------------------------------------------------------
-    // 3. WIND-BLOWN FOAM CRESTS & JET WAKE DISTURBANCE (DISTANCE-CULLED)
+    // 3. WHITECAP CREST FOAM & JET WAKE DISTURBANCE (DISTANCE-CULLED)
     // ------------------------------------------------------------------
     float foamLod = 1.0 - smoothstep(1200.0, 3200.0, dist);
     float foamPattern = 0.44;
     float crestFoam = 0.0;
+    float whitecapMask = 0.0;
     if (foamLod > 0.002 || vShockGlow > 0.002) {
       vec2 foamUv = vWorldPos.xz * 0.045 + vec2(uTime * 0.22, -uTime * 0.16);
       foamPattern = fbmFoamLod(foamUv, max(foamLod, vShockGlow));
       if (foamLod > 0.002) {
-        float foamLace = smoothstep(0.38, 0.78, foamPattern + vCrestFold * 0.42 + uStorm * 0.14);
-        crestFoam =
-          smoothstep(0.24, 0.78, vCrestFold + smoothstep(2.4, 7.6, vWaveHeight) * 0.55 + uStorm * 0.18) *
-          (0.32 + 0.68 * foamLace) *
-          foamLod;
+        // Wind-streaked trailing lace + sharp breaking whitecap ridge on steep peaks
+        vec2 streakUv = vec2(vWorldPos.x * 0.028 + vWorldPos.z * 0.018, vWorldPos.z * 0.088 - vWorldPos.x * 0.052) + vec2(uTime * 0.18, -uTime * 0.26);
+        float windLace = fbmFoamLod(streakUv, foamLod * 0.85);
+        float foamLace = smoothstep(0.36, 0.76, foamPattern * 0.65 + windLace * 0.35 + vCrestFold * 0.44 + uStorm * 0.16);
+        float crestDrive = vCrestFold + smoothstep(2.1, 7.2, vWaveHeight) * 0.58 + uStorm * 0.20;
+        crestFoam = smoothstep(0.22, 0.76, crestDrive) * (0.30 + 0.70 * foamLace) * foamLod;
+        whitecapMask = smoothstep(0.56, 0.92, crestDrive + foamPattern * 0.28) * smoothstep(0.30, 0.72, foamPattern + cap1Val * 0.35) * foamLod;
       }
     }
 
-    float totalWakeFoam = clamp(max(vWakeFoam * 0.75, fineWakeFoam), 0.0, 1.0);
-    float foamMask = clamp(crestFoam * (0.48 + uStorm * 0.42) + totalWakeFoam * 0.92, 0.0, 1.0);
+    float totalWakeFoam = clamp(max(vWakeFoam * 0.78, fineWakeFoam), 0.0, 1.0);
+    float foamMask = clamp(crestFoam * (0.50 + uStorm * 0.42) + whitecapMask * 0.48 + totalWakeFoam * 0.96, 0.0, 1.0);
 
     // ------------------------------------------------------------------
-    // 4. CRISP GGX SOLAR SPECULAR GLITTER (TROWBRIDGE-REITZ + SMITH)
+    // 4. CRISP GGX SOLAR, ECLIPSE & FIREBALL FRESNEL SPECULAR GLINTS
     // ------------------------------------------------------------------
     vec3 H = safeNormalize(L + V);
     float ndoth = max(dot(N, H), 1e-4);
@@ -487,7 +529,7 @@ const OCEAN_FRAG = /* glsl */ `
 
     // Broad ocean glitter highway + micro-facet sparkle lobe
     float distRough = smoothstep(300.0, 5200.0, dist) * 0.12;
-    float alphaBroad = clamp(mix(0.055, 0.15, uStorm) + foamMask * 0.34 + distRough, 0.03, 0.55);
+    float alphaBroad = clamp(mix(0.052, 0.145, uStorm) + foamMask * 0.34 + distRough, 0.028, 0.55);
     float a2Broad = alphaBroad * alphaBroad;
     float denomB = ndoth * ndoth * (a2Broad - 1.0) + 1.0;
     float dBroad = a2Broad / max(PI * denomB * denomB, 1e-4);
@@ -498,27 +540,43 @@ const OCEAN_FRAG = /* glsl */ `
     float fSpec = 0.02 + 0.98 * pow(max(1.0 - vdoth, 1e-4), 5.0);
     float ggxBroad = (dBroad * g1v * g1l * fSpec) / max(4.0 * ndotv * ndotl, 1e-4);
 
-    // Pinpoint grazing solar sparkle facets (attenuated by foam & storm)
-    float alphaSharp = clamp(0.019 + distRough * 0.35 + foamMask * 0.18, 0.016, 0.25);
+    // Pinpoint grazing solar & micro-ripple sparkle facets (attenuated by foam & storm)
+    float alphaSharp = clamp(0.017 + distRough * 0.34 + foamMask * 0.18, 0.014, 0.25);
     float a2Sharp = alphaSharp * alphaSharp;
     float denomS = ndoth * ndoth * (a2Sharp - 1.0) + 1.0;
     float dSharp = a2Sharp / max(PI * denomS * denomS, 1e-4);
-    float ggxSharp = dSharp * fSpec * 0.042 * (1.0 - uStorm * 0.45);
+    float ggxSharp = dSharp * fSpec * (0.046 + 0.024 * rippleEnergy) * (1.0 - uStorm * 0.42);
 
-    vec3 sunSpecCol = mix(vec3(1.55, 0.88, 0.40), vec3(1.45, 0.55, 1.48), clamp(uTrip * 0.58, 0.0, 0.78));
-    vec3 specular = sunSpecCol * clamp(ggxBroad * 1.45 + ggxSharp, 0.0, 6.8) * (1.0 - foamMask * 0.65);
+    // Twin companion sun & eclipse-corona Fresnel glint
+    vec3 twinL = safeNormalize(L + vec3(0.11, 0.06, -0.05));
+    vec3 Htwin = safeNormalize(twinL + V);
+    float ndothTwin = max(dot(N, Htwin), 1e-4);
+    float twinGlint = pow(max(ndothTwin, 1e-4), 96.0) * (0.32 + 0.95 * fresnel) * (1.0 - uStorm * 0.35);
+    vec3 twinSpecCol = mix(vec3(1.25, 0.56, 0.22), vec3(0.42, 1.05, 1.65), clamp(uTrip, 0.0, 1.0));
+
+    vec3 sunSpecCol = mix(vec3(1.58, 0.90, 0.42), vec3(1.48, 0.56, 1.52), clamp(uTrip * 0.58, 0.0, 0.78));
+    vec3 specular = sunSpecCol * clamp(ggxBroad * 1.48 + ggxSharp, 0.0, 7.2) * (1.0 - foamMask * 0.65);
+    specular += twinSpecCol * twinGlint * (1.0 - foamMask * 0.72);
     col += specular;
 
-    // Blend sunlit sea-foam albedo over water
+    // Blend sunlit sea-foam & bright aerated whitecap albedo over water
     vec3 foamLit = mix(vec3(0.86, 0.76, 0.68), vec3(0.46, 0.52, 0.64), uStorm);
     foamLit += vec3(0.32, 0.18, 0.08) * ndotl * (1.0 - uStorm * 0.5);
+    vec3 whitecapBright = mix(vec3(1.06, 0.98, 0.92), vec3(0.68, 0.76, 0.88), uStorm);
+    foamLit = mix(foamLit, whitecapBright, clamp(whitecapMask * 0.85 + totalWakeFoam * 0.45, 0.0, 1.0));
     if (uTrip > 0.05) {
       foamLit = mix(foamLit, vec3(0.75, 0.88, 1.05), clamp(uTrip * 0.35, 0.0, 0.45));
     }
-    col = mix(col, foamLit, foamMask * 0.82);
+    col = mix(col, foamLit, foamMask * 0.84);
+
+    // Subtle afterburner heat-wash glint on the churned wake immediately behind the low-flying jet
+    if (wakeWashGlow > 0.002) {
+      vec3 burnerCol = mix(vec3(1.35, 0.62, 0.24), vec3(0.38, 0.95, 1.45), clamp(uTrip * 0.7, 0.0, 0.8));
+      col += burnerCol * wakeWashGlow * (0.28 + 0.55 * fresnel);
+    }
 
     // ------------------------------------------------------------------
-    // 5. LUMINOUS EXPLOSION SHOCKWAVE RINGS & LIGHTNING REFLECTIONS
+    // 5. LUMINOUS EXPLOSION SHOCKWAVE RINGS, FIREBALL GLINTS & LIGHTNING
     // ------------------------------------------------------------------
     if (vShockGlow > 0.002) {
       vec3 shockCol = mix(vec3(1.75, 0.92, 0.38), vec3(0.38, 1.65, 1.92), clamp(uTrip, 0.0, 1.0));
@@ -526,9 +584,16 @@ const OCEAN_FRAG = /* glsl */ `
       col += shockCol * vShockGlow * 1.55 * shockLace;
     }
 
-    // Supercell lightning & aerial fireball flash reflections on ocean facets
+    // Supercell lightning & directional aerial fireball specular glints on micro-rippled ocean facets
     col += mix(vec3(0.58, 0.44, 1.25), vec3(0.35, 0.95, 1.45), clamp(uTrip * 0.6, 0.0, 1.0)) * uLightning * (0.25 + fresnel * 0.95);
-    col += vec3(1.25, 0.62, 0.22) * uExplosionFlash * (0.12 + fresnel * 0.45);
+    if (uExplosionFlash > 0.004) {
+      vec3 fireDir = safeNormalize(vec3(L.x * 0.35, 0.34, -0.88));
+      vec3 Hfire = safeNormalize(fireDir + V);
+      float ndothFire = max(dot(N, Hfire), 1e-4);
+      float fireGlint = pow(max(ndothFire, 1e-4), 38.0) * (0.55 + 1.15 * rippleEnergy) + pow(max(ndothFire, 1e-4), 8.0) * 0.28;
+      vec3 fireCol = mix(vec3(1.55, 0.72, 0.24), vec3(1.45, 0.42, 1.15), clamp(uTrip * 0.45, 0.0, 0.55));
+      col += fireCol * uExplosionFlash * (0.12 + fresnel * 0.52 + fireGlint * (0.45 + 0.75 * fresnel) * (1.0 - foamMask * 0.5));
+    }
 
     // ------------------------------------------------------------------
     // 6. SEAMLESS ATMOSPHERIC HORIZON HAZE BLEND
