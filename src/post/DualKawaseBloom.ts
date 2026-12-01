@@ -14,6 +14,9 @@ const KAWASE_VERT = /* glsl */ `
 const KAWASE_DOWNSAMPLE_FRAG = /* glsl */ `
   uniform sampler2D tDiffuse;
   uniform vec2 uHalfPixel;
+  uniform vec2 uSrcUvScale;
+  uniform vec2 uSrcMinUv;
+  uniform vec2 uSrcMaxUv;
   uniform float uPrefilter;
   uniform float uThreshold;
   uniform float uKnee;
@@ -24,7 +27,7 @@ const KAWASE_DOWNSAMPLE_FRAG = /* glsl */ `
   }
 
   vec3 sampleSanitised(vec2 uv) {
-    vec3 c = texture2D(tDiffuse, clamp(uv, vec2(0.0005), vec2(0.9995))).rgb;
+    vec3 c = texture2D(tDiffuse, clamp(uv, uSrcMinUv, uSrcMaxUv)).rgb;
     return vec3(sanitiseVal(c.r), sanitiseVal(c.g), sanitiseVal(c.b));
   }
 
@@ -41,11 +44,12 @@ const KAWASE_DOWNSAMPLE_FRAG = /* glsl */ `
 
   void main() {
     // 5-tap Dual-Kawase downsample kernel (centre + 4 bilinear half-pixel corners)
-    vec3 c0 = sampleSanitised(vUv);
-    vec3 c1 = sampleSanitised(vUv + vec2(-uHalfPixel.x, -uHalfPixel.y));
-    vec3 c2 = sampleSanitised(vUv + vec2( uHalfPixel.x, -uHalfPixel.y));
-    vec3 c3 = sampleSanitised(vUv + vec2(-uHalfPixel.x,  uHalfPixel.y));
-    vec3 c4 = sampleSanitised(vUv + vec2( uHalfPixel.x,  uHalfPixel.y));
+    vec2 centerUv = vUv * uSrcUvScale;
+    vec3 c0 = sampleSanitised(centerUv);
+    vec3 c1 = sampleSanitised(centerUv + vec2(-uHalfPixel.x, -uHalfPixel.y));
+    vec3 c2 = sampleSanitised(centerUv + vec2( uHalfPixel.x, -uHalfPixel.y));
+    vec3 c3 = sampleSanitised(centerUv + vec2(-uHalfPixel.x,  uHalfPixel.y));
+    vec3 c4 = sampleSanitised(centerUv + vec2( uHalfPixel.x,  uHalfPixel.y));
 
     vec3 outCol;
     if (uPrefilter > 0.5) {
@@ -75,6 +79,9 @@ const KAWASE_DOWNSAMPLE_FRAG = /* glsl */ `
 const KAWASE_UPSAMPLE_FRAG = /* glsl */ `
   uniform sampler2D tDiffuse;
   uniform vec2 uHalfPixel;
+  uniform vec2 uSrcUvScale;
+  uniform vec2 uSrcMinUv;
+  uniform vec2 uSrcMaxUv;
   uniform float uScatter;
   varying vec2 vUv;
 
@@ -83,20 +90,21 @@ const KAWASE_UPSAMPLE_FRAG = /* glsl */ `
   }
 
   vec3 sampleSanitised(vec2 uv) {
-    vec3 c = texture2D(tDiffuse, clamp(uv, vec2(0.0005), vec2(0.9995))).rgb;
+    vec3 c = texture2D(tDiffuse, clamp(uv, uSrcMinUv, uSrcMaxUv)).rgb;
     return vec3(sanitiseVal(c.r), sanitiseVal(c.g), sanitiseVal(c.b));
   }
 
   void main() {
+    vec2 centerUv = vUv * uSrcUvScale;
     vec3 acc = vec3(0.0);
-    acc += sampleSanitised(vUv + vec2(-uHalfPixel.x * 2.0, 0.0));
-    acc += sampleSanitised(vUv + vec2(-uHalfPixel.x,  uHalfPixel.y)) * 2.0;
-    acc += sampleSanitised(vUv + vec2(0.0,  uHalfPixel.y * 2.0));
-    acc += sampleSanitised(vUv + vec2( uHalfPixel.x,  uHalfPixel.y)) * 2.0;
-    acc += sampleSanitised(vUv + vec2( uHalfPixel.x * 2.0, 0.0));
-    acc += sampleSanitised(vUv + vec2( uHalfPixel.x, -uHalfPixel.y)) * 2.0;
-    acc += sampleSanitised(vUv + vec2(0.0, -uHalfPixel.y * 2.0));
-    acc += sampleSanitised(vUv + vec2(-uHalfPixel.x, -uHalfPixel.y)) * 2.0;
+    acc += sampleSanitised(centerUv + vec2(-uHalfPixel.x * 2.0, 0.0));
+    acc += sampleSanitised(centerUv + vec2(-uHalfPixel.x,  uHalfPixel.y)) * 2.0;
+    acc += sampleSanitised(centerUv + vec2(0.0,  uHalfPixel.y * 2.0));
+    acc += sampleSanitised(centerUv + vec2( uHalfPixel.x,  uHalfPixel.y)) * 2.0;
+    acc += sampleSanitised(centerUv + vec2( uHalfPixel.x * 2.0, 0.0));
+    acc += sampleSanitised(centerUv + vec2( uHalfPixel.x, -uHalfPixel.y)) * 2.0;
+    acc += sampleSanitised(centerUv + vec2(0.0, -uHalfPixel.y * 2.0));
+    acc += sampleSanitised(centerUv + vec2(-uHalfPixel.x, -uHalfPixel.y)) * 2.0;
 
     vec3 col = (acc / 12.0) * clamp(uScatter, 0.0, 1.5);
     gl_FragColor = vec4(clamp(col, 0.0, 24.0), 1.0);
@@ -124,11 +132,16 @@ export class DualKawaseBloom extends Pass {
   public threshold: number;
   public knee: number;
   public readonly resolution: THREE.Vector2;
+  /** Active UV scale of bloomTexture (mips[0]) when DRS renderScale < 1.0. */
+  public readonly uvScale = new THREE.Vector2(1, 1);
+  /** Half-texel size of bloomTexture (mips[0]) for bilinear edge clamping. */
+  public readonly halfTexel = new THREE.Vector2(0.0005, 0.0005);
 
   private readonly mips: THREE.WebGLRenderTarget[] = [];
   private readonly downsampleMaterial: THREE.ShaderMaterial;
   private readonly upsampleMaterial: THREE.ShaderMaterial;
   private readonly fsQuad: FullScreenQuad;
+  private _renderScale = 1.0;
 
   private readonly _clearColor = new THREE.Color(0, 0, 0);
   private readonly _oldClearColor = new THREE.Color();
@@ -171,6 +184,9 @@ export class DualKawaseBloom extends Pass {
       uniforms: {
         tDiffuse: { value: null },
         uHalfPixel: { value: new THREE.Vector2(1 / safeW, 1 / safeH) },
+        uSrcUvScale: { value: new THREE.Vector2(1, 1) },
+        uSrcMinUv: { value: new THREE.Vector2(0.5 / safeW, 0.5 / safeH) },
+        uSrcMaxUv: { value: new THREE.Vector2(1 - 0.5 / safeW, 1 - 0.5 / safeH) },
         uPrefilter: { value: 1.0 },
         uThreshold: { value: this.threshold },
         uKnee: { value: this.knee },
@@ -186,6 +202,9 @@ export class DualKawaseBloom extends Pass {
       uniforms: {
         tDiffuse: { value: null },
         uHalfPixel: { value: new THREE.Vector2(1 / safeW, 1 / safeH) },
+        uSrcUvScale: { value: new THREE.Vector2(1, 1) },
+        uSrcMinUv: { value: new THREE.Vector2(0.5 / safeW, 0.5 / safeH) },
+        uSrcMaxUv: { value: new THREE.Vector2(1 - 0.5 / safeW, 1 - 0.5 / safeH) },
         uScatter: { value: this.computeScatter() },
       },
       vertexShader: KAWASE_VERT,
@@ -240,6 +259,34 @@ export class DualKawaseBloom extends Pass {
       mipH = Math.max(1, Math.round(mipH * 0.5));
       this.mips[i].setSize(mipW, mipH);
     }
+    this.applyRenderScale();
+  }
+
+  /**
+   * Scales active bloom mip viewports & UV bounds on pre-allocated render targets
+   * without reallocating WebGLRenderTarget textures mid-flight.
+   */
+  public setRenderScale(scale: number): void {
+    this._renderScale = Number.isFinite(scale) ? THREE.MathUtils.clamp(scale, 0.5, 1.0) : 1.0;
+    this.applyRenderScale();
+  }
+
+  private applyRenderScale(): void {
+    for (let i = 0; i < this.mips.length; i++) {
+      const rt = this.mips[i];
+      const fullW = Math.max(1, rt.width);
+      const fullH = Math.max(1, rt.height);
+      const activeW = Math.max(1, Math.min(fullW, Math.round(fullW * this._renderScale)));
+      const activeH = Math.max(1, Math.min(fullH, Math.round(fullH * this._renderScale)));
+      const scaled = activeW < fullW || activeH < fullH;
+      rt.viewport.set(0, 0, activeW, activeH);
+      rt.scissor.set(0, 0, activeW, activeH);
+      rt.scissorTest = scaled;
+      if (i === 0) {
+        this.uvScale.set(activeW / fullW, activeH / fullH);
+        this.halfTexel.set(0.5 / fullW, 0.5 / fullH);
+      }
+    }
   }
 
   public override render(
@@ -256,6 +303,9 @@ export class DualKawaseBloom extends Pass {
     // 1. 4-level Dual-Kawase downsample chain (mip 0 applies NaN/Inf sanitisation + soft-knee)
     const downUniforms = this.downsampleMaterial.uniforms;
     const downHalfPixel = downUniforms.uHalfPixel.value as THREE.Vector2;
+    const downSrcUvScale = downUniforms.uSrcUvScale.value as THREE.Vector2;
+    const downSrcMinUv = downUniforms.uSrcMinUv.value as THREE.Vector2;
+    const downSrcMaxUv = downUniforms.uSrcMaxUv.value as THREE.Vector2;
     downUniforms.uThreshold.value = this.threshold;
     downUniforms.uKnee.value = this.knee;
     this.fsQuad.material = this.downsampleMaterial;
@@ -263,25 +313,37 @@ export class DualKawaseBloom extends Pass {
     let srcTex = readBuffer.texture;
     let srcW = Math.max(1, readBuffer.width);
     let srcH = Math.max(1, readBuffer.height);
+    let srcUvX = Math.min(1, Math.max(1, readBuffer.viewport.z) / srcW);
+    let srcUvY = Math.min(1, Math.max(1, readBuffer.viewport.w) / srcH);
 
     for (let i = 0; i < this.mips.length; i++) {
       const dst = this.mips[i];
+      const halfTexX = 0.5 / srcW;
+      const halfTexY = 0.5 / srcH;
       downUniforms.tDiffuse.value = srcTex;
       downUniforms.uPrefilter.value = i === 0 ? 1.0 : 0.0;
       downHalfPixel.set(1 / srcW, 1 / srcH);
+      downSrcUvScale.set(srcUvX, srcUvY);
+      downSrcMinUv.set(halfTexX, halfTexY);
+      downSrcMaxUv.set(Math.max(halfTexX, srcUvX - halfTexX), Math.max(halfTexY, srcUvY - halfTexY));
 
       renderer.setRenderTarget(dst);
       renderer.clear(true, false, false);
       this.fsQuad.render(renderer);
 
       srcTex = dst.texture;
-      srcW = dst.width;
-      srcH = dst.height;
+      srcW = Math.max(1, dst.width);
+      srcH = Math.max(1, dst.height);
+      srcUvX = Math.min(1, Math.max(1, dst.viewport.z) / srcW);
+      srcUvY = Math.min(1, Math.max(1, dst.viewport.w) / srcH);
     }
 
     // 2. 3-step Dual-Kawase 8-tap tent upsample with hardware additive blend into finer mips
     const upUniforms = this.upsampleMaterial.uniforms;
     const upHalfPixel = upUniforms.uHalfPixel.value as THREE.Vector2;
+    const upSrcUvScale = upUniforms.uSrcUvScale.value as THREE.Vector2;
+    const upSrcMinUv = upUniforms.uSrcMinUv.value as THREE.Vector2;
+    const upSrcMaxUv = upUniforms.uSrcMaxUv.value as THREE.Vector2;
     const scatter = this.computeScatter();
     const radiusScale = THREE.MathUtils.clamp(0.88 + this.radius * 0.44, 0.80, 1.35);
     upUniforms.uScatter.value = scatter;
@@ -290,8 +352,18 @@ export class DualKawaseBloom extends Pass {
     for (let i = this.mips.length - 1; i > 0; i--) {
       const src = this.mips[i];
       const dst = this.mips[i - 1];
+      const fullW = Math.max(1, src.width);
+      const fullH = Math.max(1, src.height);
+      const uvX = Math.min(1, Math.max(1, src.viewport.z) / fullW);
+      const uvY = Math.min(1, Math.max(1, src.viewport.w) / fullH);
+      const halfTexX = 0.5 / fullW;
+      const halfTexY = 0.5 / fullH;
+
       upUniforms.tDiffuse.value = src.texture;
-      upHalfPixel.set((0.5 / Math.max(1, src.width)) * radiusScale, (0.5 / Math.max(1, src.height)) * radiusScale);
+      upHalfPixel.set((0.5 / fullW) * radiusScale, (0.5 / fullH) * radiusScale);
+      upSrcUvScale.set(uvX, uvY);
+      upSrcMinUv.set(halfTexX, halfTexY);
+      upSrcMaxUv.set(Math.max(halfTexX, uvX - halfTexX), Math.max(halfTexY, uvY - halfTexY));
 
       // Do NOT clear dst: additive blend accumulates coarser halo onto finer mip in tile memory
       renderer.setRenderTarget(dst);
