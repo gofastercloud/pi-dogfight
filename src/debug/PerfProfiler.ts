@@ -143,8 +143,8 @@ export class PerfProfiler {
   private lastFrameMs = 0;
   private pendingLongTaskMs = 0;
 
-  // Capture buffer
-  private readonly cap = new Float32Array(CAPTURE_CAPACITY * NCOL);
+  // Capture buffer (lazy-allocated on first startCapture to avoid 6.3 MB in normal playback)
+  private cap: Float32Array | null = null;
   private capCount = 0;
   private capOverflow = false;
   private recording: Segment | null = null;
@@ -275,11 +275,11 @@ export class PerfProfiler {
     }
 
     if (this.recording && frame > 0) {
-      if (this.capCount >= CAPTURE_CAPACITY) {
+      const c = this.cap;
+      if (!c || this.capCount >= CAPTURE_CAPACITY) {
         this.capOverflow = true;
       } else {
         const o = this.capCount * NCOL;
-        const c = this.cap;
         c[o + COL.t] = now - this.recordStartMs;
         c[o + COL.frame] = frame;
         c[o + COL.cpu] = cpu;
@@ -328,7 +328,9 @@ export class PerfProfiler {
       if (disjoint) continue;
       const ms = ns / 1e6;
       this.rollGpu[slot.rollIdx] = ms;
-      if (slot.capIdx >= 0 && slot.capIdx < this.capCount) this.cap[slot.capIdx * NCOL + COL.gpu] = ms;
+      if (slot.capIdx >= 0 && slot.capIdx < this.capCount && this.cap) {
+        this.cap[slot.capIdx * NCOL + COL.gpu] = ms;
+      }
     }
   }
 
@@ -341,6 +343,7 @@ export class PerfProfiler {
 
   startCapture(label: string): void {
     if (this.recording) this.stopCapture();
+    if (!this.cap) this.cap = new Float32Array(CAPTURE_CAPACITY * NCOL);
     this.recording = { label, start: this.capCount, end: this.capCount, startedAt: new Date().toISOString() };
     this.recordStartMs = performance.now();
     this.syncRecBtn();
@@ -391,7 +394,7 @@ export class PerfProfiler {
       },
       segments: this.segments.map((s) => {
         const summary = (s.summary = this.summarise(s));
-        if (!includeFrames) return { label: s.label, startedAt: s.startedAt, summary };
+        if (!includeFrames || !this.cap) return { label: s.label, startedAt: s.startedAt, summary };
         const rows: number[][] = [];
         for (let i = s.start; i < s.end; i++) {
           const row: number[] = new Array(NCOL);
@@ -416,9 +419,9 @@ export class PerfProfiler {
   }
 
   private summarise(seg: Segment): SegmentSummary {
-    const n = seg.end - seg.start;
     const c = this.cap;
-    const at = (i: number, col: number) => c[(seg.start + i) * NCOL + col];
+    const n = c ? seg.end - seg.start : 0;
+    const at = (i: number, col: number) => (c ? c[(seg.start + i) * NCOL + col] : 0);
     const sorted = (col: number, filter?: (i: number) => boolean): { a: Float32Array; n: number } => {
       const a = new Float32Array(n);
       let k = 0;

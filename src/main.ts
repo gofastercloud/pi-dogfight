@@ -401,7 +401,10 @@ async function bootstrap(): Promise<void> {
   // Lights beyond TARGET_POINT_LIGHTS are switched off for the frame (explosion lights first,
   // then the nearest afterburner lights win), so a kill flash on top of six live fighters
   // can't push NUM_POINT_LIGHTS to 7 and relink every lit material mid-explosion.
-  const lightCandidates: { light: THREE.PointLight; score: number }[] = [];
+  type LightCandidate = { light: THREE.PointLight | null; score: number };
+  const lightCandidates: LightCandidate[] = scenePointLights.map(() => ({ light: null, score: Infinity }));
+  const compareLightCandidates = (a: LightCandidate, b: LightCandidate): number =>
+    a.score < b.score ? -1 : a.score > b.score ? 1 : 0;
   const lightWorldPos = new THREE.Vector3();
   // Lights must count on every camera layer. HalfResSmokePass renders puffs (layer 1) and the
   // overlay (layer 2) in their own render() calls; with lights on layer 0 only, those passes
@@ -412,7 +415,7 @@ async function bootstrap(): Promise<void> {
   });
 
   const syncConstantPointLightCount = () => {
-    lightCandidates.length = 0;
+    let activeCount = 0;
     for (let i = 0; i < scenePointLights.length; i++) {
       const light = scenePointLights[i];
       light.visible = true;
@@ -430,15 +433,22 @@ async function bootstrap(): Promise<void> {
       const dist = lightWorldPos.distanceTo(camera.position);
       // Explosion flashes (long range) outrank afterburner glow (48 m range).
       const score = light.distance > 200 ? dist - 1e9 : dist;
-      lightCandidates.push({ light, score });
+      const slot = lightCandidates[activeCount++];
+      slot.light = light;
+      slot.score = score;
     }
-    if (lightCandidates.length > TARGET_POINT_LIGHTS) {
-      lightCandidates.sort((a, b) => a.score - b.score);
-      for (let i = TARGET_POINT_LIGHTS; i < lightCandidates.length; i++) {
-        lightCandidates[i].light.visible = false;
+    if (activeCount > TARGET_POINT_LIGHTS) {
+      for (let i = activeCount; i < lightCandidates.length; i++) {
+        lightCandidates[i].light = null;
+        lightCandidates[i].score = Infinity;
       }
+      lightCandidates.sort(compareLightCandidates);
+      for (let i = TARGET_POINT_LIGHTS; i < activeCount; i++) {
+        const extra = lightCandidates[i].light;
+        if (extra) extra.visible = false;
+      }
+      activeCount = TARGET_POINT_LIGHTS;
     }
-    const activeCount = Math.min(lightCandidates.length, TARGET_POINT_LIGHTS);
     const neededPads = TARGET_POINT_LIGHTS - activeCount;
     for (let i = 0; i < padPointLights.length; i++) {
       padPointLights[i].visible = i < neededPads;
@@ -1149,13 +1159,15 @@ async function bootstrap(): Promise<void> {
     );
     vfx.update(0.016, 0, camera, warmupState.tripIntensity, 0.3);
     post.update(0, warmupState.tripIntensity, 0, 0.2);
-    // Render the warm-up frame through the offscreen smoke path too, so its composite
-    // program is linked before the first kill instead of hitching on it.
-    const prevSmokeMode = post.smokePass.mode;
-    post.smokePass.mode = 'on';
-    renderPostFrame();
-    post.smokePass.mode = prevSmokeMode;
   }
+
+  // Always warm the offscreen smoke composite shader after compileAsync (even if the user
+  // clicked Launch while compileAsync was in flight) without disrupting active playback state.
+  const prevSmokeMode = post.smokePass.mode;
+  post.smokePass.mode = 'on';
+  renderPostFrame();
+  post.smokePass.mode = prevSmokeMode;
+  post.smokePass.update(vfx.particles.hasLargeSmoke || vfx.activeExplosionCount > 0);
 
   Object.defineProperty(window, '__DOGFIGHT_DEBUG__', {
     value: debugApi,

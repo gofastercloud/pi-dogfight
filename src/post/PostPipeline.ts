@@ -619,6 +619,7 @@ export class PostPipeline {
   }
 
   public dispose(): void {
+    this.smokePass.dispose();
     this.bloomPass.dispose();
     this.anamorphicPass.dispose();
     this.finalPass.dispose();
