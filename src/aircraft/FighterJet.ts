@@ -191,6 +191,317 @@ const AERO_WING_VERTEX = /* glsl */ `
   transformed.x -= sign(position.x) * aeroBendY * aeroBendY * 0.08;
 `;
 
+// Leading-Edge Extension (LEX) high-AoA condensation vortex sheets
+const LEX_VORTEX_VERT = /* glsl */ `
+  varying vec2 vUv;
+  varying vec3 vNormal;
+  varying vec3 vViewPos;
+  uniform float uTime;
+  uniform float uIntensity;
+
+  vec3 safeNormalize(vec3 v) {
+    float len = length(v);
+    return len > 1e-5 ? v / len : vec3(0.0, 1.0, 0.0);
+  }
+
+  void main() {
+    vUv = uv;
+    vec3 p = position;
+    float aft = clamp(uv.y, 0.0, 1.0);
+    float swirl = sin(aft * 11.0 - uTime * 22.0 + uv.x * 6.28318) * 0.09 * aft * uIntensity;
+    float lift = aft * aft * 0.28 * uIntensity;
+    p.y += lift + swirl;
+    p.x += sign(p.x) * swirl * 0.65;
+    vec4 mvPos = modelViewMatrix * vec4(p, 1.0);
+    vViewPos = -mvPos.xyz;
+    vNormal = safeNormalize(normalMatrix * normal);
+    gl_Position = projectionMatrix * mvPos;
+  }
+`;
+
+const LEX_VORTEX_FRAG = /* glsl */ `
+  varying vec2 vUv;
+  varying vec3 vNormal;
+  varying vec3 vViewPos;
+  uniform float uTime;
+  uniform float uIntensity;
+  uniform float uTrip;
+
+  vec3 safeNormalize(vec3 v) {
+    float len = length(v);
+    return len > 1e-5 ? v / len : vec3(0.0, 0.0, 1.0);
+  }
+
+  vec3 lexRainbow(float t) {
+    return 0.58 + 0.42 * cos(6.28318 * (t + vec3(0.0, 0.33, 0.67)));
+  }
+
+  void main() {
+    if (uIntensity < 0.01) discard;
+    float across = smoothstep(0.0, 0.26, vUv.x) * (1.0 - smoothstep(0.74, 1.0, vUv.x));
+    float along = smoothstep(0.0, 0.14, vUv.y) * (1.0 - smoothstep(0.55, 1.0, vUv.y));
+
+    // Helical supersonic condensation filaments streaming aft
+    float stream1 = 0.5 + 0.5 * sin(vUv.y * 22.0 - uTime * 30.0 + vUv.x * 14.0);
+    float stream2 = 0.5 + 0.5 * sin(vUv.y * 37.0 - uTime * 44.0 - vUv.x * 19.0);
+    float coreBand = pow(max(across, 1e-4), 0.72);
+    float filaments = 0.42 + 0.38 * stream1 + 0.20 * stream2;
+
+    float ndotv = clamp(abs(dot(safeNormalize(vNormal), safeNormalize(vViewPos))), 0.0, 1.0);
+    float grazing = pow(max(ndotv, 1e-4), 0.38);
+
+    vec3 mist = vec3(0.90, 0.95, 1.0);
+    vec3 warmRim = vec3(1.0, 0.92, 0.84);
+    vec3 col = mix(mist, warmRim, (1.0 - across) * 0.25);
+    if (uTrip > 0.05) {
+      vec3 prism = lexRainbow(vUv.y * 1.6 - uTime * 0.7 + vUv.x * 0.5);
+      col = mix(col, prism * 1.25, clamp(uTrip * 0.62, 0.0, 0.75));
+    }
+
+    float alpha = coreBand * along * filaments * grazing * uIntensity * 0.76;
+    gl_FragColor = vec4(col, clamp(alpha, 0.0, 0.78));
+  }
+`;
+
+// Hero cockpit interior canopy glass: Schlick Fresnel periphery + high-G condensation streaks
+const COCKPIT_CANOPY_VERT = /* glsl */ `
+  varying vec2 vUv;
+  varying vec3 vNormal;
+  varying vec3 vViewPos;
+
+  vec3 safeNormalize(vec3 v) {
+    float len = length(v);
+    return len > 1e-5 ? v / len : vec3(0.0, 1.0, 0.0);
+  }
+
+  void main() {
+    vUv = uv;
+    vec4 mvPos = modelViewMatrix * vec4(position, 1.0);
+    vViewPos = -mvPos.xyz;
+    vNormal = safeNormalize(normalMatrix * normal);
+    gl_Position = projectionMatrix * mvPos;
+  }
+`;
+
+const COCKPIT_CANOPY_FRAG = /* glsl */ `
+  varying vec2 vUv;
+  varying vec3 vNormal;
+  varying vec3 vViewPos;
+  uniform float uTime;
+  uniform float uLexIntensity;
+  uniform float uTrip;
+
+  vec3 safeNormalize(vec3 v) {
+    float len = length(v);
+    return len > 1e-5 ? v / len : vec3(0.0, 0.0, 1.0);
+  }
+
+  void main() {
+    float ndotv = clamp(abs(dot(safeNormalize(vNormal), safeNormalize(vViewPos))), 0.0, 1.0);
+    float fresnel = pow(max(1.0 - ndotv, 1e-4), 3.4);
+
+    // Keep central forward combat sightline completely unobstructed
+    vec2 centered = (vUv - vec2(0.5, 0.48)) * vec2(2.0, 2.0);
+    float radial = length(centered);
+    float edgeMask = smoothstep(0.56, 1.02, radial);
+
+    // Subtle high-speed condensation streaks near outer canopy periphery
+    float streakWave =
+      0.5 + 0.5 * sin(vUv.x * 64.0 + sin(vUv.y * 12.0 - uTime * 9.0) * 1.4) *
+      (0.5 + 0.5 * sin(vUv.y * 28.0 - uTime * 18.0));
+    float streak = pow(max(streakWave, 1e-4), 3.2) * edgeMask * (0.28 + uLexIntensity * 0.72);
+
+    vec3 goldTint = vec3(1.0, 0.84, 0.52);
+    vec3 cyanTint = vec3(0.42, 0.92, 0.98);
+    vec3 glassCol = mix(goldTint, cyanTint, smoothstep(0.35, 0.9, vUv.y) * 0.45 + clamp(uTrip * 0.35, 0.0, 0.45));
+    vec3 streakCol = vec3(0.92, 0.97, 1.0);
+
+    vec3 col = glassCol * (0.35 + fresnel * 0.95) + streakCol * streak * 0.55;
+    float alpha = (fresnel * 0.24 + streak * 0.14) * edgeMask;
+    gl_FragColor = vec4(col, clamp(alpha, 0.0, 0.32));
+  }
+`;
+
+// Hero cockpit HUD combiner glass: razor-clear center with crisp emerald optical-bevel rim
+const COCKPIT_HUD_COMBINER_VERT = /* glsl */ `
+  varying vec2 vUv;
+  void main() {
+    vUv = uv;
+    gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+  }
+`;
+
+const COCKPIT_HUD_COMBINER_FRAG = /* glsl */ `
+  varying vec2 vUv;
+  uniform float uTime;
+
+  void main() {
+    float edgeX = min(vUv.x, 1.0 - vUv.x);
+    float edgeY = min(vUv.y, 1.0 - vUv.y);
+    float edgeDist = min(edgeX, edgeY);
+    float bevel = 1.0 - smoothstep(0.0, 0.045, edgeDist);
+    float bottomEmitter = (1.0 - smoothstep(0.0, 0.18, vUv.y)) * (1.0 - smoothstep(0.22, 0.48, abs(vUv.x - 0.5)));
+    float shimmer = 0.92 + 0.08 * sin(uTime * 14.0 + vUv.x * 10.0);
+
+    vec3 emerald = vec3(0.22, 0.98, 0.74);
+    vec3 col = emerald * (0.45 + bevel * 1.15 + bottomEmitter * 0.6) * shimmer;
+    float alpha = 0.025 + bevel * 0.26 + bottomEmitter * 0.08;
+    gl_FragColor = vec4(col, clamp(alpha, 0.0, 0.34));
+  }
+`;
+
+// Hero cockpit twin animated MFD tactical displays (left = Radar/RWR, right = Engine/G Telemetry)
+const COCKPIT_MFD_VERT = /* glsl */ `
+  varying vec2 vUv;
+  void main() {
+    vUv = uv;
+    gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+  }
+`;
+
+const COCKPIT_MFD_FRAG = /* glsl */ `
+  varying vec2 vUv;
+  uniform float uTime;
+  uniform float uGForce;
+  uniform float uThrottle;
+  uniform float uTrip;
+
+  void main() {
+    bool isRight = vUv.x >= 0.5;
+    vec2 uv = vec2(isRight ? (vUv.x - 0.5) * 2.0 : vUv.x * 2.0, vUv.y);
+
+    // Deep military-avionics phosphor slate backdrop with subtle scanlines
+    float scan = 0.94 + 0.06 * sin(uv.y * 96.0);
+    vec3 bg = vec3(0.02, 0.055, 0.065) * scan;
+    vec3 emerald = vec3(0.16, 0.94, 0.72);
+    vec3 amber = vec3(1.0, 0.68, 0.18);
+    vec3 crimson = vec3(1.0, 0.24, 0.28);
+
+    // Crisp 1px screen border frame
+    float borderX = min(uv.x, 1.0 - uv.x);
+    float borderY = min(uv.y, 1.0 - uv.y);
+    float border = 1.0 - smoothstep(0.015, 0.032, min(borderX, borderY));
+    vec3 col = bg + emerald * border * 0.42;
+
+    if (!isRight) {
+      // LEFT MFD: Tactical Radar / RWR Scope
+      vec2 p = (uv - vec2(0.5, 0.48)) * vec2(1.0, 0.76);
+      float r = length(p);
+      float ang = atan(p.y, p.x);
+
+      // Concentric range rings & tactical crosshairs
+      float ring1 = 1.0 - smoothstep(0.008, 0.018, abs(r - 0.14));
+      float ring2 = 1.0 - smoothstep(0.008, 0.018, abs(r - 0.27));
+      float ring3 = 1.0 - smoothstep(0.008, 0.018, abs(r - 0.39));
+      float axisX = (1.0 - smoothstep(0.004, 0.010, abs(p.y))) * (1.0 - smoothstep(0.39, 0.41, r));
+      float axisY = (1.0 - smoothstep(0.004, 0.010, abs(p.x))) * (1.0 - smoothstep(0.39, 0.41, r));
+      float scope = max(max(ring1, ring2), ring3) * 0.45 + max(axisX, axisY) * 0.28;
+
+      // Rotating radar sweep wedge with phosphor decay
+      float sweepAng = mod(-uTime * 2.1, 6.28318) - 3.14159;
+      float dAng = mod(ang - sweepAng + 6.28318, 6.28318);
+      float wedge = (1.0 - smoothstep(0.0, 1.15, dAng)) * (1.0 - smoothstep(0.38, 0.40, r));
+      float sweepLine = (1.0 - smoothstep(0.0, 0.07, dAng)) * (1.0 - smoothstep(0.38, 0.40, r));
+
+      // Animated bandit contact blips
+      vec2 b1 = vec2(0.16 * cos(uTime * 0.45), 0.18 + 0.05 * sin(uTime * 0.7));
+      vec2 b2 = vec2(-0.21 + 0.04 * sin(uTime * 0.5), 0.08 * cos(uTime * 0.6));
+      vec2 b3 = vec2(0.11, -0.14 + 0.05 * sin(uTime * 0.8));
+      float blip1 = 1.0 - smoothstep(0.014, 0.032, length(p - b1));
+      float blip2 = 1.0 - smoothstep(0.014, 0.032, length(p - b2));
+      float blip3 = 1.0 - smoothstep(0.012, 0.026, length(p - b3));
+      float pulse = 0.65 + 0.35 * sin(uTime * 9.0);
+
+      col += emerald * (scope + wedge * 0.24 + sweepLine * 0.85);
+      col += amber * (blip1 * pulse + blip2 * 0.85);
+      col += crimson * blip3 * pulse;
+    } else {
+      // RIGHT MFD: Twin Engine / Throttle Bars + G-Load Arc + Wing Attitude Silhouette
+      float thrNorm = clamp(uThrottle, 0.0, 1.0);
+      float gNorm = clamp((uGForce - 1.0) / 8.0, 0.0, 1.0);
+
+      // Left twin vertical engine thrust bars
+      float barL = step(0.10, uv.x) * step(uv.x, 0.19) * step(0.12, uv.y) * step(uv.y, 0.12 + thrNorm * 0.74);
+      float barR = step(0.22, uv.x) * step(uv.x, 0.31) * step(0.12, uv.y) * step(uv.y, 0.12 + clamp(thrNorm * 0.97 + 0.03 * sin(uTime * 11.0), 0.0, 1.0) * 0.74);
+      float barFrameL = step(0.09, uv.x) * step(uv.x, 0.20) * step(0.11, uv.y) * step(uv.y, 0.87);
+      float barFrameR = step(0.21, uv.x) * step(uv.x, 0.32) * step(0.11, uv.y) * step(uv.y, 0.87);
+      vec3 thrCol = mix(emerald, amber, smoothstep(0.72, 0.92, thrNorm));
+
+      col += emerald * max(barFrameL, barFrameR) * 0.12;
+      col += thrCol * max(barL, barR) * 0.95;
+
+      // Upper-right G-load arc gauge
+      vec2 gp = uv - vec2(0.66, 0.56);
+      float gr = length(gp);
+      float gRing = 1.0 - smoothstep(0.016, 0.032, abs(gr - 0.20));
+      float gAng = (atan(gp.y, gp.x) + 3.14159) / 6.28318;
+      float gFill = gRing * step(gAng, 0.20 + gNorm * 0.65);
+      vec3 gCol = mix(emerald, mix(amber, crimson, smoothstep(0.55, 0.88, gNorm)), smoothstep(0.35, 0.70, gNorm));
+      col += emerald * gRing * 0.22;
+      col += gCol * gFill * 1.05;
+
+      // Lower-right fighter attitude & waveform telemetry strip
+      float waveY = 0.20 + 0.045 * sin(uv.x * 26.0 - uTime * 8.5) * (0.4 + gNorm * 0.8);
+      float waveLine = (1.0 - smoothstep(0.006, 0.016, abs(uv.y - waveY))) * step(0.38, uv.x) * step(uv.x, 0.92);
+      float wingBar = (1.0 - smoothstep(0.006, 0.014, abs(gp.y))) * step(abs(gp.x), 0.11);
+      col += emerald * (waveLine * 0.85 + wingBar * 0.75);
+    }
+
+    if (uTrip > 0.1) {
+      col.rb += vec2(0.08, 0.12) * clamp(uTrip, 0.0, 1.0);
+    }
+
+    gl_FragColor = vec4(col, 0.96);
+  }
+`;
+
+// Hero cockpit master-caution & afterburner annunciator strip (4 UV-segmented lamps)
+const COCKPIT_ANNUNCIATOR_VERT = /* glsl */ `
+  varying vec2 vUv;
+  void main() {
+    vUv = uv;
+    gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+  }
+`;
+
+const COCKPIT_ANNUNCIATOR_FRAG = /* glsl */ `
+  varying vec2 vUv;
+  uniform float uTime;
+  uniform float uCaution;
+  uniform float uAfterburner;
+
+  void main() {
+    float seg = floor(clamp(vUv.x * 4.0, 0.0, 3.999));
+    float localX = fract(vUv.x * 4.0);
+    float inset = smoothstep(0.06, 0.14, localX) * (1.0 - smoothstep(0.86, 0.94, localX))
+                * smoothstep(0.10, 0.22, vUv.y) * (1.0 - smoothstep(0.78, 0.90, vUv.y));
+
+    vec3 dimHousing = vec3(0.04, 0.05, 0.06);
+    vec3 lampCol = dimHousing;
+
+    if (seg < 0.5) {
+      // MASTER CAUTION (flashes amber under high-G / Cobra)
+      float blink = 0.55 + 0.45 * sin(uTime * 16.0);
+      float lit = clamp(uCaution, 0.0, 1.0);
+      lampCol = mix(vec3(0.16, 0.10, 0.03), vec3(1.0, 0.68, 0.12) * (1.1 + blink * 0.55), lit);
+    } else if (seg < 1.5) {
+      // HIGH-G / AOA
+      float lit = clamp(uCaution * 1.15, 0.0, 1.0);
+      lampCol = mix(vec3(0.14, 0.06, 0.04), vec3(1.0, 0.34, 0.16) * 1.3, lit);
+    } else if (seg < 2.5) {
+      // FCS / LOCK READY (steady emerald)
+      lampCol = vec3(0.14, 0.92, 0.68) * (0.78 + 0.12 * sin(uTime * 4.0));
+    } else {
+      // AFTERBURNER / MAX ENGAGED
+      float lit = clamp(uAfterburner, 0.0, 1.0);
+      lampCol = mix(vec3(0.12, 0.08, 0.04), vec3(1.0, 0.54, 0.14) * 1.35, lit);
+    }
+
+    vec3 col = mix(dimHousing, lampCol, inset);
+    gl_FragColor = vec4(col, 1.0);
+  }
+`;
+
 // ---------------------------------------------------------------------------
 // SHARED COMPONENT GEOMETRIES (CONSOLIDATED & CACHED ONCE ACROSS ALL JETS)
 // ---------------------------------------------------------------------------
@@ -203,6 +514,7 @@ interface SharedParts {
   burnerCoreGeo: THREE.BufferGeometry;
   plumeGeo: THREE.BufferGeometry;
   vaporConeGeo: THREE.BufferGeometry;
+  lexVortexGeo: THREE.BufferGeometry;
   strobeGeo: THREE.BufferGeometry;
   pylonAmraamDarkGeo: THREE.BufferGeometry;
   amraamBodyGeo: THREE.BufferGeometry;
@@ -409,6 +721,8 @@ function getSharedParts(): SharedParts {
   visorGeo.translate(0, 1.04, -3.08);
   visorGeo.computeBoundingSphere();
 
+  const lexVortexGeo = buildLexVortexGeometry();
+
   sharedParts = {
     fanBladesGeo,
     spinnerGeo,
@@ -417,6 +731,7 @@ function getSharedParts(): SharedParts {
     burnerCoreGeo,
     plumeGeo,
     vaporConeGeo,
+    lexVortexGeo,
     strobeGeo,
     pylonAmraamDarkGeo,
     amraamBodyGeo,
@@ -431,6 +746,265 @@ function getSharedParts(): SharedParts {
     visorGeo,
   };
   return sharedParts;
+}
+
+/**
+ * Builds twin curved leading-edge extension (LEX) condensation vortex ribbons
+ * streaming aft from the wing-glove apex over the inner wings and between the vertical fins.
+ */
+function buildLexVortexGeometry(): THREE.BufferGeometry {
+  const segsAlong = 20;
+  const segsAcross = 6;
+  const sideEntries: MergeGeometryEntry[] = [];
+
+  for (const side of [-1, 1] as const) {
+    const verts: number[] = [];
+    const uvs: number[] = [];
+    const indices: number[] = [];
+
+    for (let i = 0; i <= segsAlong; i++) {
+      const t = i / segsAlong; // 0 = LEX apex forward, 1 = aft past vertical fins
+      const z = THREE.MathUtils.lerp(-3.65, 5.15, t);
+      const centerX = side * (1.02 + Math.pow(t, 0.85) * 1.48);
+      const centerY = 0.24 + Math.pow(t, 1.15) * 0.68;
+      const halfWidth = 0.22 + t * 0.82;
+      const archHeight = 0.10 + t * 0.34;
+
+      for (let j = 0; j <= segsAcross; j++) {
+        const u = j / segsAcross; // 0..1 across ribbon width
+        const across = (u - 0.5) * 2.0; // -1..1
+        // Arched vortex-sheet cross-section so it reads volumetrically from every camera angle
+        const rx = centerX + side * across * halfWidth;
+        const ry = centerY + (1.0 - across * across) * archHeight + across * 0.08 * t;
+        verts.push(rx, ry, z);
+        uvs.push(u, t);
+      }
+    }
+
+    const rowStride = segsAcross + 1;
+    for (let i = 0; i < segsAlong; i++) {
+      for (let j = 0; j < segsAcross; j++) {
+        const a = i * rowStride + j;
+        const b = a + 1;
+        const c = a + rowStride;
+        const d = c + 1;
+        indices.push(a, c, b);
+        indices.push(b, c, d);
+      }
+    }
+
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute('position', new THREE.Float32BufferAttribute(verts, 3));
+    geo.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));
+    geo.setIndex(indices);
+    geo.computeVertexNormals();
+    sideEntries.push({ geometry: geo, disposeSource: true });
+  }
+
+  return mergeSubGeometries(sideEntries);
+}
+
+// ---------------------------------------------------------------------------
+// HERO COCKPIT INTERIOR GEOMETRIES (CAMERA-RELATIVE AT (0, 1.97, -4.98))
+// ---------------------------------------------------------------------------
+
+interface HeroCockpitGeometries {
+  frameGeo: THREE.BufferGeometry;
+  canopyGlassGeo: THREE.BufferGeometry;
+  hudCombinerGeo: THREE.BufferGeometry;
+  mfdDualGeo: THREE.BufferGeometry;
+  annunciatorGeo: THREE.BufferGeometry;
+}
+
+let heroCockpitGeos: HeroCockpitGeometries | null = null;
+
+function getHeroCockpitGeometries(): HeroCockpitGeometries {
+  if (heroCockpitGeos) return heroCockpitGeos;
+
+  const frameEntries: MergeGeometryEntry[] = [];
+
+  // 1. Curved upper canopy bow arch (continuous frame extending cleanly into side sills)
+  const bowArc = new THREE.TorusGeometry(1.48, 0.036, 10, 44, Math.PI * 1.08);
+  frameEntries.push({
+    geometry: bowArc,
+    position: [0, -0.60, -1.26],
+    rotation: [0.05, 0, -Math.PI * 0.04],
+    disposeSource: true,
+  });
+
+  // Inner canopy bow reinforcement rib + twin latch lugs
+  const innerBow = new THREE.TorusGeometry(1.445, 0.016, 8, 40, Math.PI * 1.06);
+  frameEntries.push({
+    geometry: innerBow,
+    position: [0, -0.60, -1.23],
+    rotation: [0.05, 0, -Math.PI * 0.03],
+    disposeSource: true,
+  });
+
+  const latchGeo = new THREE.BoxGeometry(0.085, 0.036, 0.055);
+  const railGeo = new THREE.BoxGeometry(0.065, 0.065, 0.62);
+  for (const side of [-1, 1] as const) {
+    frameEntries.push({
+      geometry: latchGeo,
+      position: [side * 0.98, 0.50, -1.25],
+      rotation: [0, 0, side * -0.72],
+    });
+    frameEntries.push({
+      geometry: railGeo,
+      position: [side * 1.44, -0.68, -1.34],
+      rotation: [0.10, side * 0.18, side * -0.14],
+    });
+  }
+  latchGeo.dispose();
+  railGeo.dispose();
+
+  // 2. Sculpted anti-glare shield (coaming) & recessed instrument bulkhead
+  frameEntries.push({
+    geometry: new THREE.BoxGeometry(1.94, 0.065, 0.40),
+    position: [0, -0.56, -1.46],
+    rotation: [0.12, 0, 0],
+    disposeSource: true,
+  });
+  const sideCoamingGeo = new THREE.BoxGeometry(0.84, 0.075, 0.42);
+  for (const side of [-1, 1] as const) {
+    frameEntries.push({
+      geometry: sideCoamingGeo,
+      position: [side * 1.24, -0.64, -1.38],
+      rotation: [0.10, side * -0.16, side * -0.18],
+    });
+  }
+  sideCoamingGeo.dispose();
+
+  // Lower instrument bulkhead seated cleanly behind MFD bezels
+  frameEntries.push({
+    geometry: new THREE.BoxGeometry(2.65, 0.54, 0.14),
+    position: [0, -0.82, -1.33],
+    disposeSource: true,
+  });
+
+  // 3. HUD combiner frame (twin angled posts, open-top corner clips, optical projector shroud)
+  const hudPostGeo = new THREE.BoxGeometry(0.022, 0.34, 0.028);
+  const hudClipGeo = new THREE.BoxGeometry(0.062, 0.016, 0.024);
+  for (const side of [-1, 1] as const) {
+    frameEntries.push({
+      geometry: hudPostGeo,
+      position: [side * 0.32, -0.39, -1.36],
+      rotation: [-0.22, 0, 0],
+    });
+    frameEntries.push({
+      geometry: hudClipGeo,
+      position: [side * 0.29, -0.23, -1.32],
+      rotation: [-0.22, 0, 0],
+    });
+  }
+  hudPostGeo.dispose();
+  hudClipGeo.dispose();
+
+  frameEntries.push({
+    geometry: new THREE.CylinderGeometry(0.10, 0.13, 0.06, 16),
+    position: [0, -0.53, -1.38],
+    disposeSource: true,
+  });
+
+  // 4. Twin MFD machined bezels & annunciator hoods (positioned cleanly above control dock)
+  const mfdBezelGeo = new THREE.BoxGeometry(0.42, 0.255, 0.036);
+  const annHoodGeo = new THREE.BoxGeometry(0.25, 0.056, 0.042);
+  for (const side of [-1, 1] as const) {
+    frameEntries.push({
+      geometry: mfdBezelGeo,
+      position: [side * 0.60, -0.645, -1.24],
+      rotation: [-0.14, side * -0.15, 0],
+    });
+    frameEntries.push({
+      geometry: annHoodGeo,
+      position: [side * 0.56, -0.495, -1.28],
+      rotation: [-0.12, side * -0.12, 0],
+    });
+  }
+  mfdBezelGeo.dispose();
+  annHoodGeo.dispose();
+
+  const frameGeo = mergeSubGeometries(frameEntries);
+
+  // 5. Curved interior canopy glass dome (just outside the bow, facing inward)
+  const canopyGlassGeo = new THREE.CylinderGeometry(
+    1.51,
+    1.56,
+    1.10,
+    32,
+    8,
+    true,
+    -Math.PI * 0.46,
+    Math.PI * 0.92,
+  );
+  canopyGlassGeo.rotateX(Math.PI / 2);
+  canopyGlassGeo.translate(0, -0.56, -1.45);
+  canopyGlassGeo.computeBoundingSphere();
+
+  // 6. HUD combiner optical glass pane
+  const hudCombinerGeo = new THREE.PlaneGeometry(0.62, 0.32);
+  hudCombinerGeo.rotateX(-0.22);
+  hudCombinerGeo.translate(0, -0.39, -1.36);
+  hudCombinerGeo.computeBoundingSphere();
+
+  // 7. Twin animated MFD screens merged into 1 geometry (left UV.x in [0,0.5], right in [0.5,1])
+  const buildMfdPane = (side: -1 | 1): THREE.BufferGeometry => {
+    const pane = new THREE.PlaneGeometry(0.375, 0.215);
+    const uvAttr = pane.attributes.uv as THREE.BufferAttribute;
+    for (let i = 0; i < uvAttr.count; i++) {
+      const u = uvAttr.getX(i);
+      uvAttr.setX(i, side < 0 ? u * 0.5 : 0.5 + u * 0.5);
+    }
+    return pane;
+  };
+  const mfdDualGeo = mergeSubGeometries([
+    {
+      geometry: buildMfdPane(-1),
+      position: [-0.60, -0.645, -1.218],
+      rotation: [-0.14, 0.15, 0],
+      disposeSource: true,
+    },
+    {
+      geometry: buildMfdPane(1),
+      position: [0.60, -0.645, -1.218],
+      rotation: [-0.14, -0.15, 0],
+      disposeSource: true,
+    },
+  ]);
+
+  // 8. 4-lamp annunciator strip (left pair UV.x in [0,0.5], right pair UV.x in [0.5,1])
+  const buildAnnStrip = (side: -1 | 1): THREE.BufferGeometry => {
+    const strip = new THREE.PlaneGeometry(0.22, 0.038);
+    const uvAttr = strip.attributes.uv as THREE.BufferAttribute;
+    for (let i = 0; i < uvAttr.count; i++) {
+      const u = uvAttr.getX(i);
+      uvAttr.setX(i, side < 0 ? u * 0.5 : 0.5 + u * 0.5);
+    }
+    return strip;
+  };
+  const annunciatorGeo = mergeSubGeometries([
+    {
+      geometry: buildAnnStrip(-1),
+      position: [-0.56, -0.495, -1.255],
+      rotation: [-0.12, 0.12, 0],
+      disposeSource: true,
+    },
+    {
+      geometry: buildAnnStrip(1),
+      position: [0.56, -0.495, -1.255],
+      rotation: [-0.12, -0.12, 0],
+      disposeSource: true,
+    },
+  ]);
+
+  heroCockpitGeos = {
+    frameGeo,
+    canopyGlassGeo,
+    hudCombinerGeo,
+    mfdDualGeo,
+    annunciatorGeo,
+  };
+  return heroCockpitGeos;
 }
 
 // ---------------------------------------------------------------------------
@@ -1394,6 +1968,7 @@ export class FighterJet {
   public gForce = 1.0;
   public throttle = 1.0;
   public vaporIntensity = 0.0;
+  public lexIntensity = 0.0;
   public rollRate = 0.0;
   public pitchRate = 0.0;
   public yawRate = 0.0;
@@ -1434,7 +2009,16 @@ export class FighterJet {
   private readonly afterburnerLight: THREE.PointLight;
   private readonly vaporMat: THREE.ShaderMaterial;
   private readonly vaporMesh: THREE.Mesh;
+  private readonly lexMat: THREE.ShaderMaterial;
+  private readonly lexMesh: THREE.Mesh;
   private readonly strobeMeshes: THREE.Mesh[] = [];
+  private readonly lodDetailObjects: THREE.Object3D[] = [];
+  private readonly exteriorCockpitObjects: THREE.Object3D[] = [];
+  private readonly cockpitInteriorGroup: THREE.Group | null = null;
+  private readonly cockpitCanopyMat: THREE.ShaderMaterial | null = null;
+  private readonly cockpitHudMat: THREE.ShaderMaterial | null = null;
+  private readonly cockpitMfdMat: THREE.ShaderMaterial | null = null;
+  private readonly cockpitAnnMat: THREE.ShaderMaterial | null = null;
 
   // Pre-allocated state & scratch objects (zero per-frame heap allocations)
   private readonly wingSpan: number;
@@ -1442,6 +2026,11 @@ export class FighterJet {
   private fanPhase = 0;
   private lastVisualTime = -1;
   private hasPrevPose = false;
+  private lodNear = true;
+  private lexOverride: number | null = null;
+  private cockpitViewActive = false;
+  private cockpitViewOverride: boolean | null = null;
+  private readonly _cockpitWorldPos = new THREE.Vector3();
   private readonly prevPos = new THREE.Vector3();
   private readonly prevVel = new THREE.Vector3();
   private readonly prevQuat = new THREE.Quaternion();
@@ -1497,21 +2086,52 @@ export class FighterJet {
     // ------------------------------------------------------------------
     // 1. CONSOLIDATED STATIC HULL, INTAKES, COCKPIT, FINS & ACCENTS
     // ------------------------------------------------------------------
-    body.add(new THREE.Mesh(roleGeos.staticHullGeo, this.hullMat));
+    const staticHullMesh = new THREE.Mesh(roleGeos.staticHullGeo, this.hullMat);
+    body.add(staticHullMesh);
     body.add(new THREE.Mesh(roleGeos.staticDarkGeo, this.darkMat));
-    body.add(new THREE.Mesh(roleGeos.staticIntakeInnerGeo, roleMats.intakeInnerMat));
+
+    const intakeInnerMesh = new THREE.Mesh(roleGeos.staticIntakeInnerGeo, roleMats.intakeInnerMat);
+    body.add(intakeInnerMesh);
+    this.lodDetailObjects.push(intakeInnerMesh);
+
     body.add(new THREE.Mesh(roleGeos.staticGlowGeo, this.glowMat));
     if (roleGeos.staticOrdnanceGeo) {
-      body.add(new THREE.Mesh(roleGeos.staticOrdnanceGeo, roleMats.ordnanceMat));
+      const staticOrdnanceMesh = new THREE.Mesh(roleGeos.staticOrdnanceGeo, roleMats.ordnanceMat);
+      body.add(staticOrdnanceMesh);
+      this.lodDetailObjects.push(staticOrdnanceMesh);
     }
 
     // Consolidated backlit cockpit interior & Schlick Fresnel PMREM canopy
-    body.add(new THREE.Mesh(parts.mfdScreensGeo, roleMats.mfdMat));
-    body.add(new THREE.Mesh(parts.seatRailsGeo, roleMats.railMat));
-    body.add(new THREE.Mesh(parts.hudGlassGeo, roleMats.hudGlassMat));
-    body.add(new THREE.Mesh(parts.helmetGeo, roleMats.helmetMat));
-    body.add(new THREE.Mesh(parts.visorGeo, roleMats.visorMat));
-    body.add(new THREE.Mesh(roleGeos.canopyGeo, this.canopyMat));
+    const extMfdMesh = new THREE.Mesh(parts.mfdScreensGeo, roleMats.mfdMat);
+    const extSeatRailsMesh = new THREE.Mesh(parts.seatRailsGeo, roleMats.railMat);
+    const extHudGlassMesh = new THREE.Mesh(parts.hudGlassGeo, roleMats.hudGlassMat);
+    const extHelmetMesh = new THREE.Mesh(parts.helmetGeo, roleMats.helmetMat);
+    const extVisorMesh = new THREE.Mesh(parts.visorGeo, roleMats.visorMat);
+    const extCanopyMesh = new THREE.Mesh(roleGeos.canopyGeo, this.canopyMat);
+    body.add(
+      extMfdMesh,
+      extSeatRailsMesh,
+      extHudGlassMesh,
+      extHelmetMesh,
+      extVisorMesh,
+      extCanopyMesh,
+    );
+    this.exteriorCockpitObjects.push(
+      extMfdMesh,
+      extSeatRailsMesh,
+      extHudGlassMesh,
+      extHelmetMesh,
+      extVisorMesh,
+      extCanopyMesh,
+    );
+    this.lodDetailObjects.push(
+      extMfdMesh,
+      extSeatRailsMesh,
+      extHudGlassMesh,
+      extHelmetMesh,
+      extVisorMesh,
+      extCanopyMesh,
+    );
 
     // ------------------------------------------------------------------
     // 2. SPINNING 16-BLADE 3D TITANIUM COMPRESSOR FANS (MERGED BLADES)
@@ -1528,6 +2148,7 @@ export class FighterJet {
       fanRotor.add(new THREE.Mesh(parts.spinnerGeo, this.darkMat));
       body.add(fanRotor);
       this.fanRotors.push(fanRotor);
+      this.lodDetailObjects.push(fanRotor);
     }
 
     // ------------------------------------------------------------------
@@ -1569,6 +2190,7 @@ export class FighterJet {
       tipFlexGroup.add(tipAnchor);
 
       parent.add(tipFlexGroup);
+      this.lodDetailObjects.push(tipFlexGroup);
       return { tipFlexGroup, tipAnchor };
     };
 
@@ -1591,7 +2213,9 @@ export class FighterJet {
         aileronGeo: THREE.BufferGeometry,
       ) => {
         wingPivot.add(new THREE.Mesh(wingGeo, this.wingHullMat));
-        wingPivot.add(new THREE.Mesh(stripGeo, this.glowMat));
+        const stripMesh = new THREE.Mesh(stripGeo, this.glowMat);
+        wingPivot.add(stripMesh);
+        this.lodDetailObjects.push(stripMesh);
 
         const aileronPivot = new THREE.Group();
         aileronPivot.rotation.order = 'YXZ';
@@ -1599,6 +2223,7 @@ export class FighterJet {
         aileronPivot.rotation.y = side * -0.188;
         aileronPivot.add(new THREE.Mesh(aileronGeo, this.hullMat));
         wingPivot.add(aileronPivot);
+        this.lodDetailObjects.push(aileronPivot);
 
         const pylonStations: readonly [number, number, number][] = [
           [1.65, -0.08, 0.65],
@@ -1611,6 +2236,7 @@ export class FighterJet {
           pylonPivot.add(new THREE.Mesh(parts.pylonAmraamDarkGeo, this.darkMat));
           pylonPivot.add(new THREE.Mesh(parts.amraamBodyGeo, roleMats.ordnanceMat));
           wingPivot.add(pylonPivot);
+          this.lodDetailObjects.push(pylonPivot);
 
           const sFrac = THREE.MathUtils.clamp(px / this.wingSpan, 0, 1);
           this.counterPylonPivots.push(pylonPivot);
@@ -1658,6 +2284,7 @@ export class FighterJet {
         pivot.rotation.y = side * 0.655;
         pivot.add(new THREE.Mesh(geo, this.hullMat));
         body.add(pivot);
+        this.lodDetailObjects.push(pivot);
         return pivot;
       };
       this.leftAileronPivot = buildBanditAileron(-1, roleGeos.leftAileronGeo);
@@ -1693,6 +2320,7 @@ export class FighterJet {
           );
         }
         body.add(canardPivot);
+        this.lodDetailObjects.push(canardPivot);
         if (side < 0) this.leftCanardPivot = canardPivot;
         else this.rightCanardPivot = canardPivot;
       }
@@ -1724,6 +2352,7 @@ export class FighterJet {
       const rudderPivot = new THREE.Group();
       rudderPivot.add(new THREE.Mesh(roleGeos.rudderGeo, this.hullMat));
       rudderHinge.add(rudderPivot);
+      this.lodDetailObjects.push(rudderPivot);
 
       if (side < 0) leftRudderPivot = rudderPivot;
       else rightRudderPivot = rudderPivot;
@@ -1739,6 +2368,7 @@ export class FighterJet {
         new THREE.Mesh(side < 0 ? roleGeos.leftStabGeo : roleGeos.rightStabGeo, this.hullMat),
       );
       body.add(stabPivot);
+      this.lodDetailObjects.push(stabPivot);
 
       if (side < 0) leftStabPivot = stabPivot;
       else rightStabPivot = stabPivot;
@@ -1781,12 +2411,17 @@ export class FighterJet {
       const petalRing = new THREE.Mesh(parts.nozzlePetalRingGeo, this.darkMat);
       nozzleGimbal.add(petalRing);
       this.nozzlePetalRings.push(petalRing);
+      this.lodDetailObjects.push(petalRing);
 
       // Inner incandescent ceramic afterburner liner sleeve
-      nozzleGimbal.add(new THREE.Mesh(parts.nozzleInnerLinerGeo, this.hotLinerMat));
+      const innerLiner = new THREE.Mesh(parts.nozzleInnerLinerGeo, this.hotLinerMat);
+      nozzleGimbal.add(innerLiner);
+      this.lodDetailObjects.push(innerLiner);
 
       // Glowing turbine flameholder core disc
-      nozzleGimbal.add(new THREE.Mesh(parts.burnerCoreGeo, roleMats.burnerCoreMat));
+      const burnerCore = new THREE.Mesh(parts.burnerCoreGeo, roleMats.burnerCoreMat);
+      nozzleGimbal.add(burnerCore);
+      this.lodDetailObjects.push(burnerCore);
 
       // Animated Mach-diamond plasma plume
       const plumeMesh = new THREE.Mesh(parts.plumeGeo, this.afterburnerMat);
@@ -1829,6 +2464,26 @@ export class FighterJet {
     body.add(this.vaporMesh);
 
     // ------------------------------------------------------------------
+    // 7B. LEADING-EDGE EXTENSION (LEX) HIGH-AoA CONDENSATION VORTICES
+    // ------------------------------------------------------------------
+    this.lexMat = new THREE.ShaderMaterial({
+      vertexShader: LEX_VORTEX_VERT,
+      fragmentShader: LEX_VORTEX_FRAG,
+      transparent: true,
+      depthWrite: false,
+      blending: THREE.NormalBlending,
+      side: THREE.DoubleSide,
+      uniforms: {
+        uTime: { value: 0 },
+        uIntensity: { value: 0 },
+        uTrip: { value: 0 },
+      },
+    });
+    this.lexMesh = new THREE.Mesh(parts.lexVortexGeo, this.lexMat);
+    this.lexMesh.visible = false;
+    body.add(this.lexMesh);
+
+    // ------------------------------------------------------------------
     // 8. CAMERA & WEAPON ANCHORS (100% COMPATIBLE WITH CALLERS)
     // ------------------------------------------------------------------
     this.cockpitAnchor = new THREE.Object3D();
@@ -1842,6 +2497,156 @@ export class FighterJet {
     this.gunMuzzle = new THREE.Object3D();
     this.gunMuzzle.position.set(0.85, -0.25, -6.2);
     body.add(this.gunMuzzle);
+
+    // ------------------------------------------------------------------
+    // 9. SHOWCASE HERO COCKPIT INTERIOR (VISIBLE IN COCKPIT MODE 2)
+    // ------------------------------------------------------------------
+    if (isHero) {
+      const cockpitGeos = getHeroCockpitGeometries();
+      const cockpitGroup = new THREE.Group();
+      cockpitGroup.name = 'HeroCockpitInterior';
+      // Aligned with CameraDirector.computeCockpitView: cockpitAnchor + (0, 0.12, -0.18)
+      cockpitGroup.position.set(0, 1.97, -4.98);
+      cockpitGroup.visible = false;
+
+      const cockpitFrameMat = new THREE.MeshStandardMaterial({
+        color: 0x161b24,
+        roughness: 0.72,
+        metalness: 0.34,
+      });
+      const frameMesh = new THREE.Mesh(cockpitGeos.frameGeo, cockpitFrameMat);
+      frameMesh.frustumCulled = false;
+      cockpitGroup.add(frameMesh);
+
+      this.cockpitCanopyMat = new THREE.ShaderMaterial({
+        vertexShader: COCKPIT_CANOPY_VERT,
+        fragmentShader: COCKPIT_CANOPY_FRAG,
+        transparent: true,
+        depthWrite: false,
+        side: THREE.BackSide,
+        uniforms: {
+          uTime: { value: 0 },
+          uLexIntensity: { value: 0 },
+          uTrip: { value: 0 },
+        },
+      });
+      const canopyGlassMesh = new THREE.Mesh(cockpitGeos.canopyGlassGeo, this.cockpitCanopyMat);
+      canopyGlassMesh.frustumCulled = false;
+      cockpitGroup.add(canopyGlassMesh);
+
+      this.cockpitHudMat = new THREE.ShaderMaterial({
+        vertexShader: COCKPIT_HUD_COMBINER_VERT,
+        fragmentShader: COCKPIT_HUD_COMBINER_FRAG,
+        transparent: true,
+        depthWrite: false,
+        blending: THREE.AdditiveBlending,
+        side: THREE.DoubleSide,
+        uniforms: {
+          uTime: { value: 0 },
+        },
+      });
+      const hudCombinerMesh = new THREE.Mesh(cockpitGeos.hudCombinerGeo, this.cockpitHudMat);
+      hudCombinerMesh.frustumCulled = false;
+      cockpitGroup.add(hudCombinerMesh);
+
+      this.cockpitMfdMat = new THREE.ShaderMaterial({
+        vertexShader: COCKPIT_MFD_VERT,
+        fragmentShader: COCKPIT_MFD_FRAG,
+        transparent: true,
+        depthWrite: true,
+        uniforms: {
+          uTime: { value: 0 },
+          uGForce: { value: 1.0 },
+          uThrottle: { value: 1.0 },
+          uTrip: { value: 0 },
+        },
+      });
+      const mfdMesh = new THREE.Mesh(cockpitGeos.mfdDualGeo, this.cockpitMfdMat);
+      mfdMesh.frustumCulled = false;
+      cockpitGroup.add(mfdMesh);
+
+      this.cockpitAnnMat = new THREE.ShaderMaterial({
+        vertexShader: COCKPIT_ANNUNCIATOR_VERT,
+        fragmentShader: COCKPIT_ANNUNCIATOR_FRAG,
+        uniforms: {
+          uTime: { value: 0 },
+          uCaution: { value: 0 },
+          uAfterburner: { value: 1.0 },
+        },
+      });
+      const annMesh = new THREE.Mesh(cockpitGeos.annunciatorGeo, this.cockpitAnnMat);
+      annMesh.frustumCulled = false;
+      cockpitGroup.add(annMesh);
+
+      body.add(cockpitGroup);
+      this.cockpitInteriorGroup = cockpitGroup;
+
+      // Auto-sync cockpit interior visibility when camera is seated at cockpitAnchor
+      // unless a caller explicitly overrides via setCockpitView(boolean).
+      staticHullMesh.onBeforeRender = (_renderer, _scene, camera) => {
+        if (this.cockpitViewOverride !== null) return;
+        this.cockpitAnchor.getWorldPosition(this._cockpitWorldPos);
+        const inCockpit = camera.position.distanceToSquared(this._cockpitWorldPos) < 2.25;
+        if (inCockpit !== this.cockpitViewActive) {
+          this.applyCockpitVisibility(inCockpit);
+        }
+      };
+    }
+  }
+
+  private applyCockpitVisibility(active: boolean): void {
+    this.cockpitViewActive = active;
+    if (this.cockpitInteriorGroup) {
+      this.cockpitInteriorGroup.visible = active;
+    }
+    const showExteriorCockpit = this.lodNear && !active;
+    for (let i = 0; i < this.exteriorCockpitObjects.length; i++) {
+      this.exteriorCockpitObjects[i].visible = showExteriorCockpit;
+    }
+  }
+
+  /** Explicitly toggles the hero cockpit interior frame, MFDs, HUD combiner, and annunciators. */
+  public setCockpitView(active: boolean): void {
+    this.cockpitViewOverride = active;
+    this.applyCockpitVisibility(active);
+  }
+
+  public isCockpitView(): boolean {
+    return this.cockpitViewActive;
+  }
+
+  /** Overrides leading-edge extension (LEX) vortex intensity (0..1), or pass null for automatic G/AoA driving. */
+  public setLexIntensity(v: number | null): void {
+    this.lexOverride = v === null ? null : THREE.MathUtils.clamp(v, 0, 1);
+  }
+
+  /**
+   * Toggles distant fighter LOD. When `near === false`, hides fine exterior sub-details
+   * (cockpit internals, intake fans, pylons/ordnance, articulated flaps/canards/nozzle petals)
+   * to cut distant bandit draw calls by >80% while preserving the main silhouette and plumes.
+   */
+  public setLod(near: boolean): void {
+    if (this.lodNear === near) return;
+    this.lodNear = near;
+    for (let i = 0; i < this.lodDetailObjects.length; i++) {
+      this.lodDetailObjects[i].visible = near;
+    }
+    if (this.cockpitViewActive) {
+      for (let i = 0; i < this.exteriorCockpitObjects.length; i++) {
+        this.exteriorCockpitObjects[i].visible = false;
+      }
+    }
+    if (!near) {
+      this.vaporMesh.visible = false;
+      this.lexMesh.visible = false;
+      for (let i = 0; i < this.strobeMeshes.length; i++) {
+        this.strobeMeshes[i].visible = false;
+      }
+    }
+  }
+
+  public isLodNear(): boolean {
+    return this.lodNear;
   }
 
   public setPoseFromMotion(
@@ -2045,9 +2850,30 @@ export class FighterJet {
     this.vaporMat.uniforms.uTime.value = time;
     this.vaporMat.uniforms.uIntensity.value = this.vaporIntensity;
     this.vaporMat.uniforms.uTrip.value = tripIntensity;
-    this.vaporMesh.visible = this.vaporIntensity > 0.02;
+    this.vaporMesh.visible = this.lodNear && this.vaporIntensity > 0.02;
     const coneScale = 0.85 + this.vaporIntensity * 0.45;
     this.vaporMesh.scale.set(coneScale, coneScale, 0.9 + this.vaporIntensity * 0.35);
+
+    // 7B. Leading-Edge Extension (LEX) high-AoA condensation vortices
+    const autoLex = THREE.MathUtils.clamp(
+      Math.max(
+        (this.gForce - 2.4) / 4.8,
+        Math.abs(this.pitchRate) * 0.55,
+        this.vaporIntensity * 0.65,
+      ),
+      0,
+      1,
+    );
+    const targetLex = this.lexOverride !== null ? this.lexOverride : autoLex;
+    this.lexIntensity = THREE.MathUtils.lerp(
+      this.lexIntensity,
+      targetLex,
+      Math.min(1, dt * 10),
+    );
+    this.lexMat.uniforms.uTime.value = time;
+    this.lexMat.uniforms.uIntensity.value = this.lexIntensity;
+    this.lexMat.uniforms.uTrip.value = tripIntensity;
+    this.lexMesh.visible = this.lodNear && !this.cockpitViewActive && this.lexIntensity > 0.02;
 
     // 8. Oil-slick psychedelic hull iridescence ramp (in-place tuple mutation, zero allocation)
     const hullIridescence = THREE.MathUtils.clamp(
@@ -2060,10 +2886,41 @@ export class FighterJet {
     this.roleMats.iridescenceRange[0] = 160 + tripIntensity * 180;
     this.roleMats.iridescenceRange[1] = 460 + tripIntensity * 420;
 
-    // 9. Wingtip navigation strobe blink
-    const strobeOn = Math.sin(time * 12 + (this.role === 'hero' ? 0 : 2.1)) > 0.65;
+    // 9. Wingtip navigation strobe blink (suppressed in distant LOD)
+    const strobeOn = this.lodNear && Math.sin(time * 12 + (this.role === 'hero' ? 0 : 2.1)) > 0.65;
     for (let i = 0; i < this.strobeMeshes.length; i++) {
       this.strobeMeshes[i].visible = strobeOn;
+    }
+
+    // 10. Hero cockpit interior live shader telemetry (canopy streaks, HUD combiner, MFDs, annunciators)
+    if (this.cockpitInteriorGroup) {
+      if (this.cockpitCanopyMat) {
+        this.cockpitCanopyMat.uniforms.uTime.value = time;
+        this.cockpitCanopyMat.uniforms.uLexIntensity.value = this.lexIntensity;
+        this.cockpitCanopyMat.uniforms.uTrip.value = tripIntensity;
+      }
+      if (this.cockpitHudMat) {
+        this.cockpitHudMat.uniforms.uTime.value = time;
+      }
+      if (this.cockpitMfdMat) {
+        this.cockpitMfdMat.uniforms.uTime.value = time;
+        this.cockpitMfdMat.uniforms.uGForce.value = this.gForce;
+        this.cockpitMfdMat.uniforms.uThrottle.value = this.throttle;
+        this.cockpitMfdMat.uniforms.uTrip.value = tripIntensity;
+      }
+      if (this.cockpitAnnMat) {
+        this.cockpitAnnMat.uniforms.uTime.value = time;
+        this.cockpitAnnMat.uniforms.uCaution.value = THREE.MathUtils.clamp(
+          (this.gForce - 4.8) / 2.5,
+          0,
+          1,
+        );
+        this.cockpitAnnMat.uniforms.uAfterburner.value = THREE.MathUtils.clamp(
+          (this.throttle - 0.78) / 0.16,
+          0,
+          1,
+        );
+      }
     }
   }
 
