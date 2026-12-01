@@ -625,18 +625,25 @@ export class DogfightChoreography {
     const pitchRate = this.lastCurvePitchRate;
 
     // Signature hero stunts: monotonic Act I barrel roll, Act IV inverted Cobra, Act V victory roll
+    // Accumulate completed 2π rolls so targetBank stays continuous across t=12.6s and t=80.3s
     let targetBank = baseBank;
     let cobraAoA = 0;
-    if (t > 9.4 && t < 12.6) {
+    if (t >= 12.6) {
+      targetBank += Math.PI * 2;
+    } else if (t > 9.4) {
       const p = (t - 9.4) / 3.2;
       targetBank += THREE.MathUtils.smoothstep(p, 0, 1) * Math.PI * 2;
-    } else if (t > 56.2 && t < 63.0) {
+    }
+    if (t > 56.2 && t < 63.0) {
       // Inverted Pugachev's Cobra!
       const p = (t - 56.2) / 6.8;
       const bell = Math.sin(p * Math.PI);
       targetBank += Math.PI * bell;
       cobraAoA = bell * 0.92;
-    } else if (t > 76.8 && t < 80.3) {
+    }
+    if (t >= 80.3) {
+      targetBank += Math.PI * 2;
+    } else if (t > 76.8) {
       const p = (t - 76.8) / 3.5;
       targetBank += p * Math.PI * 2;
     }
@@ -661,8 +668,11 @@ export class DogfightChoreography {
       this.heroPitchVel = 0;
     } else {
       const stepDt = Math.min(motionDt, 0.033);
-      // Roll spring: wn=9.5 rad/s, zeta=0.74
-      const rollAccel = (targetBank - this.heroRollSpring) * 90.25 - this.heroRollVel * 14.06;
+      // Roll spring: wn=9.5 rad/s, zeta=0.74 (shortest-angle error wrap in [-π, π])
+      let rollErr = (targetBank - this.heroRollSpring) % (Math.PI * 2);
+      if (rollErr > Math.PI) rollErr -= Math.PI * 2;
+      else if (rollErr < -Math.PI) rollErr += Math.PI * 2;
+      const rollAccel = rollErr * 90.25 - this.heroRollVel * 14.06;
       this.heroRollVel += rollAccel * stepDt;
       this.heroRollSpring += this.heroRollVel * stepDt;
 
@@ -1023,7 +1033,7 @@ export class DogfightChoreography {
     const heroQ = this.hero.group.quaternion;
     for (let i = 0; i < this.enemyMissiles.length; i++) {
       const m = this.enemyMissiles[i];
-      if (!m || !m.alive) {
+      if (!m || !m.alive || !m.id.startsWith('em_')) {
         this.enemyMissiles[i] = null;
         continue;
       }
@@ -1042,7 +1052,7 @@ export class DogfightChoreography {
 
     for (let i = 0; i < this.enemyMissiles.length; i++) {
       const m = this.enemyMissiles[i];
-      if (!m || !m.alive) {
+      if (!m || !m.alive || !m.id.startsWith('em_')) {
         this.enemyMissiles[i] = null;
         continue;
       }
