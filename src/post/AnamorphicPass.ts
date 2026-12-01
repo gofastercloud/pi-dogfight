@@ -78,20 +78,32 @@ const ANAMORPHIC_BLUR_FRAG = /* glsl */ `
     return (isnan(v) || isinf(v)) ? 0.0 : clamp(v, 0.0, 32.0);
   }
 
-  vec3 sampleSafe(vec2 uv) {
-    if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0) {
-      return vec3(0.0);
-    }
-    vec3 c = texture2D(tDiffuse, uv).rgb;
-    return vec3(sanitiseVal(c.r), sanitiseVal(c.g), sanitiseVal(c.b));
+  vec3 sampleSafe(vec2 uv, vec2 fadeMargin) {
+    vec2 halfTexel = uTexelSize * 0.5;
+    vec2 minUv = clamp(halfTexel, vec2(1e-4), vec2(0.49));
+    vec2 maxUv = vec2(1.0) - minUv;
+    vec2 safeUv = clamp(uv, minUv, maxUv);
+
+    // Smooth boundary falloff prevents hard vertical brightness steps when wide-stride
+    // horizontal blur taps cross the viewport margin (Metal/ANGLE safe, non-inverted smoothstep).
+    float fadeX = smoothstep(-fadeMargin.x, 0.0, uv.x) * (1.0 - smoothstep(1.0, 1.0 + fadeMargin.x, uv.x));
+    float fadeY = smoothstep(-fadeMargin.y, 0.0, uv.y) * (1.0 - smoothstep(1.0, 1.0 + fadeMargin.y, uv.y));
+    float edgeMask = clamp(fadeX * fadeY, 0.0, 1.0);
+
+    vec3 c = texture2D(tDiffuse, safeUv).rgb;
+    return vec3(sanitiseVal(c.r), sanitiseVal(c.g), sanitiseVal(c.b)) * edgeMask;
   }
 
   void main() {
     float stepX = uTexelSize.x * uStride;
     float chromaOffset = stepX * uChromaSpread;
+    vec2 fadeMargin = vec2(
+      max(stepX * 3.0 + abs(chromaOffset), 0.045),
+      max(uTexelSize.y * 4.0, 0.02)
+    );
 
     // Symmetric exponential-Gaussian weights normalised to preserve peak energy without washout
-    vec3 acc = sampleSafe(vUv) * 0.220;
+    vec3 acc = sampleSafe(vUv, fadeMargin) * 0.220;
 
     float w1 = 0.168;
     float w2 = 0.114;
@@ -99,20 +111,20 @@ const ANAMORPHIC_BLUR_FRAG = /* glsl */ `
     float w4 = 0.040;
 
     // Inner taps (1, 2)
-    acc += (sampleSafe(vec2(vUv.x - stepX * 1.0, vUv.y)) + sampleSafe(vec2(vUv.x + stepX * 1.0, vUv.y))) * w1;
-    acc += (sampleSafe(vec2(vUv.x - stepX * 2.0, vUv.y)) + sampleSafe(vec2(vUv.x + stepX * 2.0, vUv.y))) * w2;
+    acc += (sampleSafe(vec2(vUv.x - stepX * 1.0, vUv.y), fadeMargin) + sampleSafe(vec2(vUv.x + stepX * 1.0, vUv.y), fadeMargin)) * w1;
+    acc += (sampleSafe(vec2(vUv.x - stepX * 2.0, vUv.y), fadeMargin) + sampleSafe(vec2(vUv.x + stepX * 2.0, vUv.y), fadeMargin)) * w2;
 
     // Outer taps (3, 4) with subtle optical blue-outward / red-inward cylindrical glass fringe
-    vec3 l3 = sampleSafe(vec2(vUv.x - stepX * 3.0, vUv.y));
-    vec3 r3 = sampleSafe(vec2(vUv.x + stepX * 3.0, vUv.y));
-    float l3b = sampleSafe(vec2(vUv.x - stepX * 3.0 - chromaOffset, vUv.y)).b;
-    float r3b = sampleSafe(vec2(vUv.x + stepX * 3.0 + chromaOffset, vUv.y)).b;
+    vec3 l3 = sampleSafe(vec2(vUv.x - stepX * 3.0, vUv.y), fadeMargin);
+    vec3 r3 = sampleSafe(vec2(vUv.x + stepX * 3.0, vUv.y), fadeMargin);
+    float l3b = sampleSafe(vec2(vUv.x - stepX * 3.0 - chromaOffset, vUv.y), fadeMargin).b;
+    float r3b = sampleSafe(vec2(vUv.x + stepX * 3.0 + chromaOffset, vUv.y), fadeMargin).b;
     acc += vec3(l3.r + r3.r, l3.g + r3.g, (l3.b + r3.b) * 0.5 + (l3b + r3b) * 0.5) * w3;
 
-    vec3 l4 = sampleSafe(vec2(vUv.x - stepX * 4.0, vUv.y));
-    vec3 r4 = sampleSafe(vec2(vUv.x + stepX * 4.0, vUv.y));
-    float l4r = sampleSafe(vec2(vUv.x - stepX * 4.0 + chromaOffset, vUv.y)).r;
-    float r4r = sampleSafe(vec2(vUv.x + stepX * 4.0 - chromaOffset, vUv.y)).r;
+    vec3 l4 = sampleSafe(vec2(vUv.x - stepX * 4.0, vUv.y), fadeMargin);
+    vec3 r4 = sampleSafe(vec2(vUv.x + stepX * 4.0, vUv.y), fadeMargin);
+    float l4r = sampleSafe(vec2(vUv.x - stepX * 4.0 + chromaOffset, vUv.y), fadeMargin).r;
+    float r4r = sampleSafe(vec2(vUv.x + stepX * 4.0 - chromaOffset, vUv.y), fadeMargin).r;
     acc += vec3((l4.r + r4.r) * 0.5 + (l4r + r4r) * 0.5, l4.g + r4.g, l4.b + r4.b) * w4;
 
     gl_FragColor = vec4(clamp(acc, 0.0, 24.0), 1.0);

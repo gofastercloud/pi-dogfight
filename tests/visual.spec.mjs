@@ -37,6 +37,7 @@ function auditGlslShaders() {
     'src/environment/WorldEnvironment.ts',
     'src/aircraft/FighterJet.ts',
     'src/vfx/BayhemVFX.ts',
+    'src/post/AnamorphicPass.ts',
     'src/post/PostPipeline.ts',
   ];
 
@@ -88,6 +89,11 @@ function auditGlslShaders() {
   assert.ok(
     postSrc.includes('isnan(') && postSrc.includes('isinf('),
     'src/post/PostPipeline.ts must sanitise non-finite (isnan/isinf) HDR values before bloom',
+  );
+  const anamorphicSrc = fs.readFileSync(path.join(ROOT_DIR, 'src/post/AnamorphicPass.ts'), 'utf8');
+  assert.ok(
+    !anamorphicSrc.includes('uv.x < 0.0 || uv.x > 1.0') && anamorphicSrc.includes('smoothstep('),
+    'src/post/AnamorphicPass.ts must use smooth boundary falloff instead of hard uv.x edge clipping',
   );
   console.log('[PASS] Static GLSL pow() clamp & HDR sanitiser audit');
 }
@@ -388,6 +394,72 @@ function analysePngRegion(pngBuffer) {
     nonBlackRatio: nonBlack / count,
     sampleCount: count,
   };
+}
+
+function assertNoVerticalMarginSeam(pngBuffer) {
+  const { width, height, bpp, pixels } = decodePngRgb(pngBuffer);
+  const colMeanLum = (x, y0, y1) => {
+    let sum = 0;
+    let count = 0;
+    for (let y = y0; y < y1; y++) {
+      const idx = (y * width + x) * bpp;
+      sum += 0.299 * pixels[idx] + 0.587 * pixels[idx + 1] + 0.114 * pixels[idx + 2];
+      count++;
+    }
+    return sum / count;
+  };
+
+  const skyY0 = Math.floor(height * 0.14);
+  const skyY1 = Math.floor(height * 0.36);
+  const seaY0 = Math.floor(height * 0.62);
+  const seaY1 = Math.floor(height * 0.76);
+
+  const sky = new Float64Array(width);
+  const sea = new Float64Array(width);
+  for (let x = 0; x < width; x++) {
+    sky[x] = colMeanLum(x, skyY0, skyY1);
+    sea[x] = colMeanLum(x, seaY0, seaY1);
+  }
+
+  const margins = [
+    { name: 'left', u0: 0.015, u1: 0.22 },
+    { name: 'right', u0: 0.955, u1: 0.99 },
+  ];
+
+  let worstStep1 = 0;
+  let worstStep3 = 0;
+  let worstKink = 0;
+
+  for (const { name, u0, u1 } of margins) {
+    const x0 = Math.max(4, Math.floor(width * u0));
+    const x1 = Math.min(width - 5, Math.floor(width * u1));
+    for (let x = x0; x <= x1; x++) {
+      const d1s = sky[x] - sky[x - 1];
+      const d1o = sea[x] - sea[x - 1];
+      if (d1s * d1o > 0) {
+        worstStep1 = Math.max(worstStep1, Math.min(Math.abs(d1s), Math.abs(d1o)));
+      }
+      const d3s = sky[x] - sky[x - 3];
+      const d3o = sea[x] - sea[x - 3];
+      if (d3s * d3o > 0) {
+        worstStep3 = Math.max(worstStep3, Math.min(Math.abs(d3s), Math.abs(d3o)));
+      }
+      const ks = sky[x + 1] - sky[x - 1] - (sky[x + 4] - sky[x - 4]) / 4;
+      const ko = sea[x + 1] - sea[x - 1] - (sea[x + 4] - sea[x - 4]) / 4;
+      if (ks * ko > 0) {
+        const kink = Math.min(Math.abs(ks), Math.abs(ko));
+        worstKink = Math.max(worstKink, kink);
+        assert.ok(
+          kink < 1.2,
+          `Vertical sky/ocean margin seam detected on ${name} margin at x=${x} (u=${(x / width).toFixed(3)}): kink=${kink.toFixed(2)}`,
+        );
+      }
+    }
+  }
+
+  assert.ok(worstStep1 < 1.8, `Sharp 1-px vertical margin step across sky/ocean: ${worstStep1.toFixed(2)}`);
+  assert.ok(worstStep3 < 3.0, `Sharp 3-px vertical margin step across sky/ocean: ${worstStep3.toFixed(2)}`);
+  return { worstStep1, worstStep3, worstKink };
 }
 
 // ---------------------------------------------------------------------------
@@ -699,6 +771,18 @@ async function run() {
       `Switching away from cockpit should reset camera.up to (0,1,0) (got [${chaseUp.join(', ')}])`,
     );
     console.log('[PASS] Cockpit jet-aligned camera.up and clean mode reset verified');
+
+    // Regression check: t = 27.6 s chase camera must have no full-height vertical margin seam across sky and ocean
+    await clickSelector(cdp, '#btn-hud');
+    await cdp.evaluate(`window.__DOGFIGHT_DEBUG__.seek(27.6)`);
+    await waitFrames(cdp, 2);
+    const seamShot = await cdp.send('Page.captureScreenshot', { format: 'png' });
+    const seamStats = assertNoVerticalMarginSeam(Buffer.from(seamShot.data, 'base64'));
+    await clickSelector(cdp, '#btn-hud');
+    await waitFrames(cdp, 1);
+    console.log(
+      `[PASS] No vertical sky/ocean margin seam at t=27.6s chase (step1=${seamStats.worstStep1.toFixed(2)}, step3=${seamStats.worstStep3.toFixed(2)}, kink=${seamStats.worstKink.toFixed(2)})`,
+    );
 
     // Verify Orbit mode allows free mouse drag without being overwritten
     await cdp.evaluate(`window.__DOGFIGHT_DEBUG__.seek(2.0)`);
