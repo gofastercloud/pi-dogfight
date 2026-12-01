@@ -35,8 +35,13 @@ const MIME_TYPES = {
 function auditGlslShaders() {
   const shaderFiles = [
     'src/environment/WorldEnvironment.ts',
+    'src/environment/OceanSurface.ts',
+    'src/environment/SkyAndClouds.ts',
+    'src/environment/Monoliths.ts',
+    'src/environment/SeaStacks.ts',
     'src/aircraft/FighterJet.ts',
     'src/vfx/BayhemVFX.ts',
+    'src/vfx/MissileTrails.ts',
     'src/post/AnamorphicPass.ts',
     'src/post/PostPipeline.ts',
   ];
@@ -631,17 +636,29 @@ async function run() {
     const debugCheck = await cdp.evaluate(`(() => {
       const d = window.__DOGFIGHT_DEBUG__;
       if (!d) return null;
-      const requiredKeys = ['currentTime', 'camMode', 'cameraTag', 'cameraPosition', 'hudEnabled', 'tripIntensity', 'isPlaying', 'fps'];
+      const requiredKeys = [
+        'currentTime',
+        'camMode',
+        'cameraTag',
+        'cameraPosition',
+        'hudEnabled',
+        'tripIntensity',
+        'isPlaying',
+        'pilotMode',
+        'fps',
+      ];
       const missing = requiredKeys.filter((k) => !(k in d));
       return {
         missing,
         hasSeek: typeof d.seek === 'function',
+        hasSetPilotMode: typeof d.setPilotMode === 'function',
         isFrozen: Object.isFrozen(d),
       };
     })()`);
     assert.ok(debugCheck, 'window.__DOGFIGHT_DEBUG__ is not exposed');
     assert.deepEqual(debugCheck.missing, [], `Missing debug keys: ${debugCheck.missing.join(', ')}`);
     assert.equal(debugCheck.hasSeek, true, 'window.__DOGFIGHT_DEBUG__.seek(t) must be a function');
+    assert.equal(debugCheck.hasSetPilotMode, true, 'window.__DOGFIGHT_DEBUG__.setPilotMode(on) must be a function');
     assert.equal(debugCheck.isFrozen, true, 'window.__DOGFIGHT_DEBUG__ must be read-only (frozen)');
     console.log('[PASS] window.__DOGFIGHT_DEBUG__ telemetry interface verified');
 
@@ -876,6 +893,78 @@ async function run() {
     assert.equal(playState.btnText, '❚❚', 'Play button should display pause icon while playing');
     assert.ok(playState.currentTime > tBeforePlay + 0.05, 'Timeline should advance while playing');
     console.log(`[PASS] Play/Pause toggle advances timeline (${tBeforePlay.toFixed(2)}s -> ${playState.currentTime.toFixed(2)}s)`);
+
+    // Verify Pilot Override ('F' key + setPilotMode(true)) renders cleanly & restores Director Showcase on 'F' toggle off
+    const directorBeforePilot = await cdp.evaluate(`({
+      pilotMode: window.__DOGFIGHT_DEBUG__.pilotMode,
+      cameraTag: window.__DOGFIGHT_DEBUG__.cameraTag,
+    })`);
+    assert.equal(directorBeforePilot.pilotMode, false, 'Pilot mode should default to false in Director Showcase');
+
+    await pressKey(cdp, 'f', 'KeyF');
+    await waitFrames(cdp, 4);
+    const pilotKeyOn = await cdp.evaluate(`({
+      pilotMode: window.__DOGFIGHT_DEBUG__.pilotMode,
+      cameraTag: window.__DOGFIGHT_DEBUG__.cameraTag,
+      btnActive: document.getElementById('btn-pilot').classList.contains('active'),
+      pillVisible: !document.getElementById('pilot-hint-pill').classList.contains('hidden'),
+      noLetterbox: document.body.classList.contains('no-letterbox'),
+    })`);
+    assert.equal(pilotKeyOn.pilotMode, true, "Pressing 'F' should enable Pilot Override");
+    assert.equal(pilotKeyOn.cameraTag, 'PILOT OVERRIDE', `Expected PILOT OVERRIDE tag, got ${pilotKeyOn.cameraTag}`);
+    assert.equal(pilotKeyOn.btnActive, true, '#btn-pilot should carry .active in Pilot Override');
+    assert.equal(pilotKeyOn.pillVisible, true, '#pilot-hint-pill should be visible in Pilot Override');
+    assert.equal(pilotKeyOn.noLetterbox, true, 'Letterbox bars should clear in Pilot Override');
+
+    const pilotShot = await cdp.send('Page.captureScreenshot', { format: 'png' });
+    const pilotPngStats = analysePngRegion(Buffer.from(pilotShot.data, 'base64'));
+    const pilotGlStats = await cdp.evaluate(`window.__DOGFIGHT_DEBUG__.sampleCanvasStats()`);
+    assert.ok(
+      pilotPngStats.meanLuminance > 12 && pilotPngStats.colourVariance > 25,
+      `Pilot Override screenshot blank/flat (lum=${pilotPngStats.meanLuminance.toFixed(2)}, var=${pilotPngStats.colourVariance.toFixed(2)})`,
+    );
+    assert.ok(
+      pilotGlStats.meanLuminance > 12 && pilotGlStats.colourVariance > 25,
+      `Pilot Override WebGL framebuffer blank/flat (lum=${pilotGlStats.meanLuminance.toFixed(2)}, var=${pilotGlStats.colourVariance.toFixed(2)})`,
+    );
+
+    await pressKey(cdp, 'f', 'KeyF');
+    await waitFrames(cdp, 3);
+    const pilotKeyOff = await cdp.evaluate(`({
+      pilotMode: window.__DOGFIGHT_DEBUG__.pilotMode,
+      cameraTag: window.__DOGFIGHT_DEBUG__.cameraTag,
+      btnActive: document.getElementById('btn-pilot').classList.contains('active'),
+      pillHidden: document.getElementById('pilot-hint-pill').classList.contains('hidden'),
+      noLetterbox: document.body.classList.contains('no-letterbox'),
+    })`);
+    assert.equal(pilotKeyOff.pilotMode, false, "Second 'F' press should restore Director Showcase");
+    assert.notEqual(pilotKeyOff.cameraTag, 'PILOT OVERRIDE', 'Director cameraTag should restore on Pilot exit');
+    assert.equal(pilotKeyOff.btnActive, false, '#btn-pilot should clear .active after Pilot exit');
+    assert.equal(pilotKeyOff.pillHidden, true, '#pilot-hint-pill should hide after Pilot exit');
+    assert.equal(pilotKeyOff.noLetterbox, false, 'Letterbox bars should restore in Director Showcase');
+
+    // Also verify debug API setPilotMode(true) -> render -> setPilotMode(false)
+    await cdp.evaluate(`window.__DOGFIGHT_DEBUG__.setPilotMode(true)`);
+    await waitFrames(cdp, 3);
+    const pilotApiState = await cdp.evaluate(`({
+      pilotMode: window.__DOGFIGHT_DEBUG__.pilotMode,
+      glStats: window.__DOGFIGHT_DEBUG__.sampleCanvasStats(),
+    })`);
+    assert.equal(pilotApiState.pilotMode, true, 'setPilotMode(true) should enter Pilot Override');
+    assert.ok(
+      pilotApiState.glStats.meanLuminance > 12 && pilotApiState.glStats.colourVariance > 25,
+      `setPilotMode(true) rendered blank/flat frame (lum=${pilotApiState.glStats.meanLuminance.toFixed(2)}, var=${pilotApiState.glStats.colourVariance.toFixed(2)})`,
+    );
+    await cdp.evaluate(`window.__DOGFIGHT_DEBUG__.setPilotMode(false)`);
+    await waitFrames(cdp, 2);
+    assert.equal(
+      await cdp.evaluate(`window.__DOGFIGHT_DEBUG__.pilotMode`),
+      false,
+      'setPilotMode(false) should restore Director Showcase',
+    );
+    console.log(
+      `[PASS] Pilot Override ('F' toggle & setPilotMode) verified (pngLum=${pilotPngStats.meanLuminance.toFixed(1)}, pngVar=${pilotPngStats.colourVariance.toFixed(0)}, glLum=${pilotGlStats.meanLuminance.toFixed(1)})`,
+    );
 
     // Assert zero shader errors, console errors, or page errors
     const shaderErrors = await cdp.evaluate(`window.__WEBGL_SHADER_ERRORS__ || []`);

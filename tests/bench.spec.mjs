@@ -467,12 +467,15 @@ async function run() {
       mobile: false,
     });
 
-    // Trap any WebGL2 shader compilation or programme link failures
+    // Trap any WebGL2 shader compilation or programme link failures & count mid-run compiles
     await cdp.send('Page.addScriptToEvaluateOnNewDocument', {
       source: `(() => {
         window.__WEBGL_SHADER_ERRORS__ = [];
+        window.__WEBGL_COMPILE_COUNT__ = 0;
+        window.__WEBGL_LINK_COUNT__ = 0;
         const origCompile = WebGL2RenderingContext.prototype.compileShader;
         WebGL2RenderingContext.prototype.compileShader = function(shader) {
+          window.__WEBGL_COMPILE_COUNT__++;
           origCompile.call(this, shader);
           if (!this.getShaderParameter(shader, this.COMPILE_STATUS)) {
             window.__WEBGL_SHADER_ERRORS__.push('ShaderCompileError: ' + (this.getShaderInfoLog(shader) || 'unknown'));
@@ -480,6 +483,7 @@ async function run() {
         };
         const origLink = WebGL2RenderingContext.prototype.linkProgram;
         WebGL2RenderingContext.prototype.linkProgram = function(program) {
+          window.__WEBGL_LINK_COUNT__++;
           origLink.call(this, program);
           if (!this.getProgramParameter(program, this.LINK_STATUS)) {
             window.__WEBGL_SHADER_ERRORS__.push('ProgramLinkError: ' + (this.getProgramInfoLog(program) || 'unknown'));
@@ -525,6 +529,11 @@ async function run() {
       await new Promise((r) => setTimeout(r, 50));
     }
     assert.equal(await cdp.evaluate(`window.__DOGFIGHT_DEBUG__.isPlaying`), true, 'Playback must be engaged before benchmarking');
+
+    const compileCountsBefore = await cdp.evaluate(`({
+      compiles: window.__WEBGL_COMPILE_COUNT__ || 0,
+      links: window.__WEBGL_LINK_COUNT__ || 0,
+    })`);
 
     const actResults = [];
     const allDeltas = [];
@@ -595,6 +604,11 @@ async function run() {
     const ringBufferStats = await cdp.evaluate(`window.__DOGFIGHT_DEBUG__.getPerfStats()`);
     assertPerfStatsShape(ringBufferStats, 'Final 120-frame ring buffer');
 
+    const compileCountsAfter = await cdp.evaluate(`({
+      compiles: window.__WEBGL_COMPILE_COUNT__ || 0,
+      links: window.__WEBGL_LINK_COUNT__ || 0,
+    })`);
+
     // Assert zero shader, page, or console errors
     const shaderErrors = await cdp.evaluate(`window.__WEBGL_SHADER_ERRORS__ || []`);
     assert.deepEqual(shaderErrors, [], `WebGL shader compilation/link errors:\n${shaderErrors.join('\n')}`);
@@ -615,6 +629,35 @@ async function run() {
       frameMsP99: overallTiming.frameMsP99,
       fps: overallTiming.fps,
     };
+
+    // v2 Draw-call & zero-compile regression gates (vs v1: Act III 212 draws, avg 116 draws)
+    const act3 = actResults.find((r) => r.label === 'Act 3');
+    const peakDraws = Math.max(...actResults.map((r) => r.drawCalls));
+    assert.ok(act3 && act3.drawCalls < 130, `Act III draw-call regression: ${act3?.drawCalls} (gate < 130, v1 was 212)`);
+    assert.ok(peakDraws < 130, `Peak draw-call regression across Acts I–V: ${peakDraws} (gate < 130)`);
+    assert.ok(summary.drawCalls < 95, `All-acts average draw-call regression: ${summary.drawCalls} (gate < 95, v1 was 116)`);
+
+    const programCounts = new Set(actResults.map((r) => r.programs));
+    assert.equal(
+      programCounts.size,
+      1,
+      `WebGL program count drifted across Acts I–V: [${actResults.map((r) => `${r.label}=${r.programs}`).join(', ')}]`,
+    );
+    assert.equal(
+      ringBufferStats.programs,
+      actResults[0].programs,
+      `Final ring-buffer program count (${ringBufferStats.programs}) drifted from Act I–V (${actResults[0].programs})`,
+    );
+    assert.equal(
+      compileCountsAfter.compiles,
+      compileCountsBefore.compiles,
+      `Mid-run WebGL shader compile detected during Acts I–V (${compileCountsBefore.compiles} -> ${compileCountsAfter.compiles})`,
+    );
+    assert.equal(
+      compileCountsAfter.links,
+      compileCountsBefore.links,
+      `Mid-run WebGL program link detected during Acts I–V (${compileCountsBefore.links} -> ${compileCountsAfter.links})`,
+    );
 
     const report = {
       viewport: {
@@ -640,6 +683,9 @@ async function run() {
     console.log('\nBENCH_JSON_START');
     console.log(JSON.stringify(report, null, 2));
     console.log('BENCH_JSON_END');
+    console.log(
+      `[PASS] v2 regression gates: Act 3=${act3.drawCalls} (<130), peak=${peakDraws} (<130), avg=${summary.drawCalls} (<95), progs=${summary.programs} constant I–V (0 mid-run compiles)`,
+    );
     console.log('[PASS] 5-act WebGL benchmark completed with zero console or WebGL errors');
   } finally {
     if (cdp) cdp.close();
