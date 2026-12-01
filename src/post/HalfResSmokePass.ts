@@ -35,6 +35,8 @@ const COMPOSITE_FRAG = /* glsl */ `
   void main() {
     vec4 sceneCol = texture2D(tScene, vUv);
     vec4 smoke = uHasSmoke > 0.5 ? texture2D(tSmoke, vUv) : vec4(0.0);
+    smoke.a = clamp(smoke.a, 0.0, 1.0);
+    smoke.rgb = max(smoke.rgb, vec3(0.0));
     gl_FragColor = vec4(sceneCol.rgb * (1.0 - smoke.a) + smoke.rgb, sceneCol.a);
     gl_FragDepth = texture2D(tSceneDepth, vUv).r;
   }
@@ -135,11 +137,9 @@ export class HalfResSmokePass extends Pass {
     this.enabled = on;
     const smokeLayer = on ? SMOKE_LAYER : 0;
     const overlayLayer = on ? OVERLAY_LAYER : 0;
-    this.puffMesh.userData.homeLayer = smokeLayer;
-    this.puffMesh.layers.set(smokeLayer);
+    this.setLayerPreservingDebugHide(this.puffMesh, smokeLayer);
     for (const o of this.overlay) {
-      o.userData.homeLayer = overlayLayer;
-      o.layers.set(overlayLayer);
+      this.setLayerPreservingDebugHide(o, overlayLayer);
     }
     const m = this.puffMat;
     m.uniforms.uOffscreen.value = on ? 1 : 0;
@@ -153,7 +153,14 @@ export class HalfResSmokePass extends Pass {
     } else {
       m.blending = THREE.NormalBlending;
     }
-    m.needsUpdate = true;
+  }
+
+  private setLayerPreservingDebugHide(obj: THREE.Object3D, layer: number): void {
+    obj.userData.homeLayer = layer;
+    // Preserve debug-hidden objects parked on layer 31 so toggling smoke doesn't un-hide them.
+    if (!obj.layers.isEnabled(31)) {
+      obj.layers.set(layer);
+    }
   }
 
   public setSize(width: number, height: number): void {
@@ -195,34 +202,36 @@ export class HalfResSmokePass extends Pass {
     renderer.getClearColor(this.clearColor);
     const prevClearAlpha = renderer.getClearAlpha();
 
-    // Puffs with the debug layer off sit on layer 31; treat them as absent.
-    const hasSmoke = puffMesh.visible && puffMesh.layers.isEnabled(SMOKE_LAYER);
-    if (hasSmoke) {
-      const u = puffMat.uniforms;
-      u.tSceneDepth.value = readBuffer.depthTexture;
-      (u.uInvTargetSize.value as THREE.Vector2).set(1 / this.smokeRT.width, 1 / this.smokeRT.height);
-      (u.uCameraNearFar.value as THREE.Vector2).set(camera.near, camera.far);
+    try {
+      // Puffs with the debug layer off sit on layer 31; treat them as absent.
+      const hasSmoke = puffMesh.visible && puffMesh.layers.isEnabled(SMOKE_LAYER);
+      if (hasSmoke) {
+        const u = puffMat.uniforms;
+        u.tSceneDepth.value = readBuffer.depthTexture;
+        (u.uInvTargetSize.value as THREE.Vector2).set(1 / this.smokeRT.width, 1 / this.smokeRT.height);
+        (u.uCameraNearFar.value as THREE.Vector2).set(camera.near, camera.far);
 
-      renderer.setRenderTarget(this.smokeRT);
-      renderer.setClearColor(0x000000, 0);
-      renderer.clear(true, false, false);
-      renderer.autoClear = false;
-      camera.layers.set(SMOKE_LAYER);
+        renderer.setRenderTarget(this.smokeRT);
+        renderer.setClearColor(0x000000, 0);
+        renderer.clear(true, false, false);
+        renderer.autoClear = false;
+        camera.layers.set(SMOKE_LAYER);
+        renderer.render(this.scene, camera);
+      }
+
+      this.compositeMat.uniforms.tScene.value = readBuffer.texture;
+      this.compositeMat.uniforms.tSceneDepth.value = readBuffer.depthTexture;
+      this.compositeMat.uniforms.uHasSmoke.value = hasSmoke ? 1 : 0;
+
+      renderer.setRenderTarget(this.renderToScreen ? null : writeBuffer);
+      renderer.autoClear = true;
+      camera.layers.set(OVERLAY_LAYER);
       renderer.render(this.scene, camera);
+    } finally {
+      camera.layers.mask = prevMask;
+      renderer.autoClear = prevAutoClear;
+      renderer.setClearColor(this.clearColor, prevClearAlpha);
     }
-
-    this.compositeMat.uniforms.tScene.value = readBuffer.texture;
-    this.compositeMat.uniforms.tSceneDepth.value = readBuffer.depthTexture;
-    this.compositeMat.uniforms.uHasSmoke.value = hasSmoke ? 1 : 0;
-
-    renderer.setRenderTarget(this.renderToScreen ? null : writeBuffer);
-    renderer.autoClear = true;
-    camera.layers.set(OVERLAY_LAYER);
-    renderer.render(this.scene, camera);
-
-    camera.layers.mask = prevMask;
-    renderer.autoClear = prevAutoClear;
-    renderer.setClearColor(this.clearColor, prevClearAlpha);
   }
 
   public dispose(): void {
