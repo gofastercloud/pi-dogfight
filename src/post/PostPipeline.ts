@@ -19,13 +19,19 @@ const CINEMA_LSD_FINAL_SHADER = {
     uPrevViewProjInvViewProj: { value: new THREE.Matrix4() },
     uMotionBlurScale: { value: 0 },
     uTime: { value: 0 },
-    uTrip: { value: 0 },
+    uTripIntensity: { value: 0 },
     uShock: { value: 0 },
     uSpeed: { value: 0 },
     uShockRadius: { value: 0.35 },
     uShockAmp: { value: 0 },
     uAspect: { value: 16 / 9 },
     uResolution: { value: new THREE.Vector2(1920, 1080) },
+    uSceneUvScale: { value: new THREE.Vector2(1, 1) },
+    uSceneHalfTexel: { value: new THREE.Vector2(0.5 / 1920, 0.5 / 1080) },
+    uBloomUvScale: { value: new THREE.Vector2(1, 1) },
+    uBloomHalfTexel: { value: new THREE.Vector2(0.5 / 960, 0.5 / 540) },
+    uAnamorphicUvScale: { value: new THREE.Vector2(1, 1) },
+    uAnamorphicHalfTexel: { value: new THREE.Vector2(0.5 / 960, 0.5 / 270) },
   },
   vertexShader: /* glsl */ `
     varying vec2 vUv;
@@ -46,13 +52,19 @@ const CINEMA_LSD_FINAL_SHADER = {
     uniform mat4 uPrevViewProjInvViewProj;
     uniform float uMotionBlurScale;
     uniform float uTime;
-    uniform float uTrip;
+    uniform float uTripIntensity;
     uniform float uShock;
     uniform float uSpeed;
     uniform float uShockRadius;
     uniform float uShockAmp;
     uniform float uAspect;
     uniform vec2 uResolution;
+    uniform vec2 uSceneUvScale;
+    uniform vec2 uSceneHalfTexel;
+    uniform vec2 uBloomUvScale;
+    uniform vec2 uBloomHalfTexel;
+    uniform vec2 uAnamorphicUvScale;
+    uniform vec2 uAnamorphicHalfTexel;
     varying vec2 vUv;
 
     const mat3 LINEAR_SRGB_TO_LINEAR_REC2020 = mat3(
@@ -88,8 +100,13 @@ const CINEMA_LSD_FINAL_SHADER = {
     }
 
     vec3 sampleScene(vec2 uv) {
-      vec2 safeUv = clamp(uv, vec2(0.001), vec2(0.999));
-      return sanitiseVec3(texture2D(tDiffuse, safeUv).rgb);
+      vec2 clampedLogical = clamp(uv, vec2(0.001), vec2(0.999));
+      vec2 texUv = clamp(
+        clampedLogical * uSceneUvScale,
+        uSceneHalfTexel,
+        max(uSceneUvScale - uSceneHalfTexel, uSceneHalfTexel)
+      );
+      return sanitiseVec3(texture2D(tDiffuse, texUv).rgb);
     }
 
     // Tone-compressed perceptual luma keeps HDR emissives from over-triggering edge smoothing
@@ -193,7 +210,7 @@ const CINEMA_LSD_FINAL_SHADER = {
     }
 
     void main() {
-      float trip = clamp(uTrip, 0.0, 1.5);
+      float trip = clamp(uTripIntensity, 0.0, 1.5);
       float shock = clamp(uShock, 0.0, 1.5);
       float speed = clamp(uSpeed, 0.0, 1.5);
       float aspect = max(uAspect, 0.5);
@@ -208,8 +225,8 @@ const CINEMA_LSD_FINAL_SHADER = {
       vec2 radialAspect = aspectDist > 1e-4 ? aspectCentered / aspectDist : vec2(1.0, 0.0);
       vec2 radialUv = vec2(radialAspect.x / aspect, radialAspect.y);
 
-      float safeX = (abs(aspectCentered.x) < 1e-5 && abs(aspectCentered.y) < 1e-5) ? 1e-5 : aspectCentered.x;
-      float angle = atan(aspectCentered.y, safeX);
+      float angle = 0.0;
+      float edgeMask = 0.0;
 
       // 1. Expanding screen-space shockwave refraction ripple on detonations & sonic booms
       float ringEnv = 0.0;
@@ -223,12 +240,16 @@ const CINEMA_LSD_FINAL_SHADER = {
         uv = clamp(uv + radialUv * wave * 0.022, vec2(0.001), vec2(0.999));
       }
 
-      // 2. Peripheral psychedelic wave warp (central dogfight stays razor crisp)
-      float edgeMask = smoothstep(0.26, 0.80, aspectDist);
-      if (trip > 0.06) {
-        float tripWarp = smoothstep(0.06, 1.50, trip);
-        float ripple = sin(aspectDist * 14.0 - uTime * 3.2 + angle * 3.0) * 0.0038 * tripWarp * edgeMask;
-        uv = clamp(uv + radialUv * ripple, vec2(0.001), vec2(0.999));
+      // 2. Peripheral psychedelic wave warp (fast-path skipped when uTripIntensity < 0.01)
+      if (uTripIntensity >= 0.01) {
+        float safeX = (abs(aspectCentered.x) < 1e-5 && abs(aspectCentered.y) < 1e-5) ? 1e-5 : aspectCentered.x;
+        angle = atan(aspectCentered.y, safeX);
+        edgeMask = smoothstep(0.26, 0.80, aspectDist);
+        if (trip > 0.06) {
+          float tripWarp = smoothstep(0.06, 1.50, trip);
+          float ripple = sin(aspectDist * 14.0 - uTime * 3.2 + angle * 3.0) * 0.0038 * tripWarp * edgeMask;
+          uv = clamp(uv + radialUv * ripple, vec2(0.001), vec2(0.999));
+        }
       }
 
       // 3. Sanitised scene sample + luma-guided post-AA + optical chromatic dispersion
@@ -237,18 +258,23 @@ const CINEMA_LSD_FINAL_SHADER = {
 
       float cornerGain = 0.42 + smoothstep(0.08, 0.78, dist) * 1.12;
       float caAmt = (0.0011 + shock * 0.0105 + ringEnv * 0.015 + speed * 0.0026 + trip * 0.0054) * cornerGain;
-      vec2 caVec = centered * caAmt;
+      vec2 caOffset = centered * caAmt;
 
       // Subtle tangential prism shear on outer periphery during LSD overdrive
-      vec2 tangentUv = vec2(-radialUv.y, radialUv.x);
-      vec2 prismShear = tangentUv * (trip * edgeMask * 0.0032);
+      if (uTripIntensity >= 0.01) {
+        vec2 tangentUv = vec2(-radialUv.y, radialUv.x);
+        caOffset += tangentUv * (trip * edgeMask * 0.0032);
+      }
 
-      vec3 caCol = vec3(
-        sampleScene(uv + caVec + prismShear).r,
-        baseCol.g,
-        sampleScene(uv - caVec - prismShear).b
-      );
-      vec3 col = max(aaCol + (caCol - baseCol), vec3(0.0));
+      vec3 col = aaCol;
+      if (dot(caOffset, caOffset) > 1e-8) {
+        vec3 caCol = vec3(
+          sampleScene(uv + caOffset).r,
+          baseCol.g,
+          sampleScene(uv - caOffset).b
+        );
+        col = max(aaCol + (caCol - baseCol), vec3(0.0));
+      }
 
       // 4. Analytic camera-velocity shutter motion blur (uPrevViewProj * invViewProj)
       //    fused with peripheral high-Mach radial streaks; screen centre stays razor-sharp
@@ -306,9 +332,19 @@ const CINEMA_LSD_FINAL_SHADER = {
       }
 
       // 5. Fused HDR Dual-Kawase bloom + horizontal anamorphic streak compositing
-      vec3 bloomCol = sanitiseVec3(texture2D(tBloom, uv).rgb) * max(uBloomStrength, 0.0);
-      vec3 coreStreak = sanitiseVec3(texture2D(tAnamorphicCore, uv).rgb);
-      vec3 wideStreak = sanitiseVec3(texture2D(tAnamorphicWide, uv).rgb);
+      vec2 bloomUv = clamp(
+        uv * uBloomUvScale,
+        uBloomHalfTexel,
+        max(uBloomUvScale - uBloomHalfTexel, uBloomHalfTexel)
+      );
+      vec2 anaUv = clamp(
+        uv * uAnamorphicUvScale,
+        uAnamorphicHalfTexel,
+        max(uAnamorphicUvScale - uAnamorphicHalfTexel, uAnamorphicHalfTexel)
+      );
+      vec3 bloomCol = sanitiseVec3(texture2D(tBloom, bloomUv).rgb) * max(uBloomStrength, 0.0);
+      vec3 coreStreak = sanitiseVec3(texture2D(tAnamorphicCore, anaUv).rgb);
+      vec3 wideStreak = sanitiseVec3(texture2D(tAnamorphicWide, anaUv).rgb);
 
       float borderDist = abs(uv.x - 0.5) * 2.0;
       float edgeTaper = 1.0 - smoothstep(0.86, 1.0, borderDist) * 0.28;
@@ -328,7 +364,8 @@ const CINEMA_LSD_FINAL_SHADER = {
       }
 
       // 6. LSD Chromatic Prism Aura & Peripheral Edge-Kaleidoscope Overdrive (0% - 150%)
-      if (trip > 0.03) {
+      //    Fast-path branch guard skips kaleidoscope/prism texture taps when uTripIntensity < 0.01
+      if (uTripIntensity >= 0.01 && trip > 0.03) {
         float edgePrism = smoothstep(0.22, 0.82, aspectDist);
 
         // Peripheral 6-fold kaleidoscope reflection engages smoothly past 40% overdrive
@@ -419,6 +456,7 @@ export class PostPipeline {
   private _prevCamFov = 64;
   private _hasPrevCamera = false;
   private _motionBlurScale = 0;
+  private _renderScale = 1.0;
 
   constructor(renderer: THREE.WebGLRenderer, scene: THREE.Scene, camera: THREE.PerspectiveCamera) {
     this._renderer = renderer;
@@ -427,25 +465,27 @@ export class PostPipeline {
     const w = Math.max(1, window.innerWidth);
     const h = Math.max(1, window.innerHeight);
     const dpr = renderer.getPixelRatio();
+    const fullW = Math.max(1, Math.round(w * dpr));
+    const fullH = Math.max(1, Math.round(h * dpr));
 
-    // 2x MSAA on HalfFloat FBO cuts Apple Silicon tile-memory bandwidth in half;
-    // paired with luma-guided edge smoothing inside the fused final pass
-    const rt = new THREE.WebGLRenderTarget(w, h, {
+    // Pre-allocate max-DPR HalfFloat FBO with 2x MSAA so mid-flight DRS transitions
+    // only scale active viewport/UV bounds without reallocating WebGLRenderTarget textures
+    const rt = new THREE.WebGLRenderTarget(fullW, fullH, {
       type: THREE.HalfFloatType,
       samples: Math.min(2, renderer.capabilities.maxSamples),
       // Resolved scene depth: soft depth test for the half-res smoke pass
-      depthTexture: new THREE.DepthTexture(w, h),
+      depthTexture: new THREE.DepthTexture(fullW, fullH),
     });
 
     this.composer = new EffectComposer(renderer, rt);
     this.composer.addPass(new RenderPass(scene, camera));
 
     // 0. Half-resolution explosion smoke composite (disabled until attachSmoke binds the puff layer)
-    this.smokePass = new HalfResSmokePass(scene, camera, w * dpr, h * dpr);
+    this.smokePass = new HalfResSmokePass(scene, camera, fullW, fullH);
     this.composer.addPass(this.smokePass);
 
     // 1. 4-level Dual-Kawase HDR bloom pyramid (sanitises NaN/Inf pre-downsample; no full-res write)
-    this.bloomPass = new DualKawaseBloom(w, h, {
+    this.bloomPass = new DualKawaseBloom(fullW, fullH, {
       strength: 0.56,
       radius: 0.48,
       threshold: 0.90,
@@ -454,7 +494,7 @@ export class PostPipeline {
     this.composer.addPass(this.bloomPass);
 
     // 2. Separable low-res horizontal cyan/amber anamorphic streaks (fused in final pass)
-    this.anamorphicPass = new AnamorphicPass(w, h, {
+    this.anamorphicPass = new AnamorphicPass(fullW, fullH, {
       intensity: 0.54,
       threshold: 0.94,
       knee: 0.32,
@@ -473,9 +513,58 @@ export class PostPipeline {
     uniforms.uAnamorphicIntensity.value = this.anamorphicPass.intensity;
     uniforms.uAnamorphicCoreWeight.value = this.anamorphicPass.coreWeight;
     uniforms.uAnamorphicWideWeight.value = this.anamorphicPass.wideWeight;
-    (uniforms.uResolution.value as THREE.Vector2).set(w * dpr, h * dpr);
     uniforms.uAspect.value = w / h;
     this.composer.addPass(this.finalPass);
+    this.applyRenderScale();
+  }
+
+  /** Current dynamic resolution render scale in [0.5, 1.0]. */
+  public get renderScale(): number {
+    return this._renderScale;
+  }
+
+  /**
+   * Scales active render viewports and UV bounds across all pre-allocated post-processing
+   * render targets without reallocating WebGLRenderTarget textures mid-flight.
+   */
+  public setRenderScale(scale: number): void {
+    const safeScale = Number.isFinite(scale) ? THREE.MathUtils.clamp(scale, 0.5, 1.0) : 1.0;
+    this._renderScale = safeScale;
+    this.applyRenderScale();
+  }
+
+  private applyRenderScale(): void {
+    const rt1 = this.composer.renderTarget1;
+    const rt2 = this.composer.renderTarget2;
+    const fullW = Math.max(1, rt1.width);
+    const fullH = Math.max(1, rt1.height);
+    const activeW = Math.max(1, Math.min(fullW, Math.round(fullW * this._renderScale)));
+    const activeH = Math.max(1, Math.min(fullH, Math.round(fullH * this._renderScale)));
+    const scaled = activeW < fullW || activeH < fullH;
+
+    rt1.viewport.set(0, 0, activeW, activeH);
+    rt1.scissor.set(0, 0, activeW, activeH);
+    rt1.scissorTest = scaled;
+
+    rt2.viewport.set(0, 0, activeW, activeH);
+    rt2.scissor.set(0, 0, activeW, activeH);
+    rt2.scissorTest = scaled;
+
+    const sceneUvX = activeW / fullW;
+    const sceneUvY = activeH / fullH;
+
+    this.smokePass.setRenderScale(this._renderScale, sceneUvX, sceneUvY);
+    this.bloomPass.setRenderScale(this._renderScale);
+    this.anamorphicPass.setRenderScale(this._renderScale);
+
+    const uniforms = this.finalPass.uniforms;
+    (uniforms.uResolution.value as THREE.Vector2).set(activeW, activeH);
+    (uniforms.uSceneUvScale.value as THREE.Vector2).set(sceneUvX, sceneUvY);
+    (uniforms.uSceneHalfTexel.value as THREE.Vector2).set(0.5 / fullW, 0.5 / fullH);
+    (uniforms.uBloomUvScale.value as THREE.Vector2).copy(this.bloomPass.uvScale);
+    (uniforms.uBloomHalfTexel.value as THREE.Vector2).copy(this.bloomPass.halfTexel);
+    (uniforms.uAnamorphicUvScale.value as THREE.Vector2).copy(this.anamorphicPass.uvScale);
+    (uniforms.uAnamorphicHalfTexel.value as THREE.Vector2).copy(this.anamorphicPass.halfTexel);
   }
 
   /** Route the puff layer through the half-res smoke pass (call once the VFX are in the scene). */
@@ -487,11 +576,10 @@ export class PostPipeline {
   public setSize(w: number, h: number): void {
     const safeW = Math.max(1, w);
     const safeH = Math.max(1, h);
-    const dpr = this._renderer.getPixelRatio();
     this.composer.setSize(safeW, safeH);
     this.smokePass.prime(this._renderer);
-    (this.finalPass.uniforms.uResolution.value as THREE.Vector2).set(safeW * dpr, safeH * dpr);
     this.finalPass.uniforms.uAspect.value = safeW / safeH;
+    this.applyRenderScale();
   }
 
   /**
@@ -596,7 +684,7 @@ export class PostPipeline {
     (uniforms.uPrevViewProjInvViewProj.value as THREE.Matrix4).copy(this._reprojMatrix);
     uniforms.uMotionBlurScale.value = this._motionBlurScale;
     uniforms.uTime.value = safeTime;
-    uniforms.uTrip.value = safeTrip;
+    uniforms.uTripIntensity.value = safeTrip;
     uniforms.uShock.value = safeShock;
     uniforms.uSpeed.value = safeSpeed;
     uniforms.uShockRadius.value = this._shockWaveRadius;

@@ -1,9 +1,11 @@
 import * as THREE from 'three';
 
 const CONDUIT_VERT = /* glsl */ `
+  attribute float aPhase;
   varying vec2 vUv;
   varying vec3 vWorldPos;
   varying vec3 vWorldNormal;
+  varying float vPhase;
 
   vec3 safeNormalize(vec3 v) {
     float len = length(v);
@@ -12,9 +14,15 @@ const CONDUIT_VERT = /* glsl */ `
 
   void main() {
     vUv = uv;
-    vec4 wp = modelMatrix * vec4(position, 1.0);
+    vPhase = aPhase;
+    #ifdef USE_INSTANCING
+      mat4 worldMat = modelMatrix * instanceMatrix;
+    #else
+      mat4 worldMat = modelMatrix;
+    #endif
+    vec4 wp = worldMat * vec4(position, 1.0);
     vWorldPos = wp.xyz;
-    vWorldNormal = safeNormalize(mat3(modelMatrix) * normal);
+    vWorldNormal = safeNormalize(mat3(worldMat) * normal);
     gl_Position = projectionMatrix * viewMatrix * wp;
   }
 `;
@@ -23,12 +31,12 @@ const CONDUIT_FRAG = /* glsl */ `
   varying vec2 vUv;
   varying vec3 vWorldPos;
   varying vec3 vWorldNormal;
+  varying float vPhase;
 
   uniform float uTime;
   uniform float uTrip;
   uniform float uReveal;
   uniform float uLightning;
-  uniform float uPhase;
 
   vec3 safeNormalize(vec3 v) {
     float len = length(v);
@@ -48,15 +56,15 @@ const CONDUIT_FRAG = /* glsl */ `
     float fresnel = pow(max(1.0 - ndotv, 1e-4), 2.4);
 
     // Counter-propagating circumferential energy pulses & glyph-like cadence
-    float waveA = sin(vUv.x * 37.6991 - uTime * 4.2 + uPhase) * 0.5 + 0.5;
-    float waveB = sin(vUv.x * 75.3982 + uTime * 2.7 - uPhase * 1.6) * 0.5 + 0.5;
+    float waveA = sin(vUv.x * 37.6991 - uTime * 4.2 + vPhase) * 0.5 + 0.5;
+    float waveB = sin(vUv.x * 75.3982 + uTime * 2.7 - vPhase * 1.6) * 0.5 + 0.5;
     float pulse = pow(max(waveA, 1e-4), 5.0) * 0.78 + pow(max(waveB, 1e-4), 7.0) * 0.45;
 
     // Rhythmic architectural conduit node segments around the ring
     float segmentGate = smoothstep(0.18, 0.36, abs(sin(vUv.x * 56.5486)));
 
     // Iridescent LSD prism hue shifting with view angle and orbital phase
-    float hue = fract(0.78 + vUv.x * 1.5 + fresnel * 0.36 - uTime * 0.14 + uPhase * 0.19);
+    float hue = fract(0.78 + vUv.x * 1.5 + fresnel * 0.36 - uTime * 0.14 + vPhase * 0.19);
     vec3 prismCol = hsv2rgb(vec3(hue, 0.94, 0.92));
     vec3 hotCore = vec3(0.95, 0.88, 1.15);
 
@@ -70,7 +78,7 @@ const CONDUIT_FRAG = /* glsl */ `
 `;
 
 interface ShardOrbit {
-  group: THREE.Group;
+  assemblyIndex: number;
   angleOffset: number;
   orbitRadius: number;
   orbitSpeed: number;
@@ -79,18 +87,49 @@ interface ShardOrbit {
   verticalFreq: number;
   spinSpeed: number;
   tiltAngle: number;
+  scaleX: number;
+  scaleY: number;
+  scaleZ: number;
 }
 
 interface MonolithAssembly {
-  root: THREE.Group;
-  outerRingGroup: THREE.Group;
-  innerGimbalGroup: THREE.Group;
-  conduitMat: THREE.ShaderMaterial;
   basePosition: THREE.Vector3;
+  radiusScale: number;
+  tiltX: number;
   baseRotSpeedY: number;
   outerSpinZ: number;
   innerSpinX: number;
-  shards: ShardOrbit[];
+  pylonOffset: number;
+  pylonLocalMatrices: THREE.Matrix4[];
+}
+
+/** Merges non-indexed BufferGeometries sharing position/normal/uv attributes into a single draw. */
+function mergeNonIndexedGeometries(geos: THREE.BufferGeometry[]): THREE.BufferGeometry {
+  let totalVerts = 0;
+  for (const g of geos) {
+    totalVerts += g.getAttribute('position').count;
+  }
+  const positions = new Float32Array(totalVerts * 3);
+  const normals = new Float32Array(totalVerts * 3);
+  const uvs = new Float32Array(totalVerts * 2);
+
+  let vOffset = 0;
+  for (const g of geos) {
+    const pos = g.getAttribute('position') as THREE.BufferAttribute;
+    const norm = g.getAttribute('normal') as THREE.BufferAttribute;
+    const uv = g.getAttribute('uv') as THREE.BufferAttribute;
+    positions.set(pos.array as Float32Array, vOffset * 3);
+    normals.set(norm.array as Float32Array, vOffset * 3);
+    uvs.set(uv.array as Float32Array, vOffset * 2);
+    vOffset += pos.count;
+    g.dispose();
+  }
+
+  const merged = new THREE.BufferGeometry();
+  merged.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+  merged.setAttribute('normal', new THREE.BufferAttribute(normals, 3));
+  merged.setAttribute('uv', new THREE.BufferAttribute(uvs, 2));
+  return merged;
 }
 
 /**
@@ -255,10 +294,35 @@ function createBevelledShardGeometry(radius: number, halfHeight: number): THREE.
   return geo;
 }
 
+const REF_RING_RADIUS = 245;
+
 export class Monoliths {
   public readonly group = new THREE.Group();
 
   private readonly assemblies: MonolithAssembly[] = [];
+  private readonly shards: ShardOrbit[] = [];
+  private readonly conduitMat: THREE.ShaderMaterial;
+
+  // Consolidated GPU-instanced meshes (7 total draw calls when visible in Acts III-IV)
+  private readonly outerRingInst: THREE.InstancedMesh;
+  private readonly outerConduitInst: THREE.InstancedMesh;
+  private readonly pylonInst: THREE.InstancedMesh;
+  private readonly gimbalRingInst: THREE.InstancedMesh;
+  private readonly gimbalConduitInst: THREE.InstancedMesh;
+  private readonly shardBodyInst: THREE.InstancedMesh;
+  private readonly shardConduitInst: THREE.InstancedMesh;
+
+  // Pre-allocated scratch transforms (zero per-frame heap allocations)
+  private readonly _rootMatrices: THREE.Matrix4[] = [];
+  private readonly _pos = new THREE.Vector3();
+  private readonly _scale = new THREE.Vector3();
+  private readonly _euler = new THREE.Euler();
+  private readonly _quat = new THREE.Quaternion();
+  private readonly _localMat = new THREE.Matrix4();
+  private readonly _outerMat = new THREE.Matrix4();
+  private readonly _gimbalMat = new THREE.Matrix4();
+  private readonly _ringScaleMat = new THREE.Matrix4();
+  private readonly _instMat = new THREE.Matrix4();
 
   constructor() {
     this.group.visible = false;
@@ -275,9 +339,19 @@ export class Monoliths {
       flatShading: true,
     });
 
-    const shardGeo = createBevelledShardGeometry(13.5, 48.0);
-    const shardConduitGeo = createBevelledRingGeometry(14.0, 0.9, 1.2, 6, 0.22);
-    const pylonGeo = new THREE.BoxGeometry(26, 28, 16);
+    this.conduitMat = new THREE.ShaderMaterial({
+      vertexShader: CONDUIT_VERT,
+      fragmentShader: CONDUIT_FRAG,
+      transparent: true,
+      depthWrite: false,
+      blending: THREE.AdditiveBlending,
+      uniforms: {
+        uTime: { value: 0 },
+        uTrip: { value: 0 },
+        uReveal: { value: 0 },
+        uLightning: { value: 0 },
+      },
+    });
 
     const configs = [
       // Central Act IV cathedral arena megastructure framing Cobra & Supernova
@@ -290,109 +364,76 @@ export class Monoliths {
       { pos: new THREE.Vector3(0, 745, -2450), radius: 315, tiltX: 0.18, tiltZ: -0.14, shards: 10, phase: 5.5 },
     ];
 
-    for (let idx = 0; idx < configs.length; idx++) {
+    const ringCount = configs.length;
+    const pylonsPerRing = 12;
+    const totalPylons = ringCount * pylonsPerRing;
+    let totalShards = 0;
+    for (let i = 0; i < ringCount; i++) {
+      totalShards += configs[i].shards;
+    }
+
+    // Shared canonical geometries (baked into vertical-tilted cathedral plane)
+    const outerBodyGeo = createBevelledRingGeometry(REF_RING_RADIUS, 13.5, 11.0, 36, 0.30);
+    outerBodyGeo.rotateX(Math.PI / 2);
+
+    const innerConduitGeo = createBevelledRingGeometry(REF_RING_RADIUS - 13.8, 1.6, 1.9, 48, 0.25);
+    innerConduitGeo.rotateX(Math.PI / 2);
+    const outerConduitRingGeo = createBevelledRingGeometry(REF_RING_RADIUS + 13.6, 1.1, 1.4, 48, 0.25);
+    outerConduitRingGeo.rotateX(Math.PI / 2);
+    const outerConduitsGeo = mergeNonIndexedGeometries([innerConduitGeo, outerConduitRingGeo]);
+
+    const gimbalRefRadius = REF_RING_RADIUS * 0.76;
+    const gimbalBodyGeo = createBevelledRingGeometry(gimbalRefRadius, 5.8, 5.2, 24, 0.32);
+    gimbalBodyGeo.rotateX(Math.PI / 2);
+
+    const gimbalConduitGeo = createBevelledRingGeometry(gimbalRefRadius - 5.9, 1.1, 1.3, 36, 0.25);
+    gimbalConduitGeo.rotateX(Math.PI / 2);
+
+    const pylonGeo = new THREE.BoxGeometry(26, 28, 16);
+    const shardGeo = createBevelledShardGeometry(13.5, 48.0);
+    const shardConduitGeo = createBevelledRingGeometry(14.0, 0.9, 1.2, 6, 0.22);
+
+    const ringPhases = new Float32Array(ringCount);
+    const shardPhases = new Float32Array(totalShards);
+    const dummy = new THREE.Object3D();
+
+    let shardCursor = 0;
+    for (let idx = 0; idx < ringCount; idx++) {
       const cfg = configs[idx];
-      const root = new THREE.Group();
-      root.position.copy(cfg.pos);
+      ringPhases[idx] = cfg.phase;
+      this._rootMatrices.push(new THREE.Matrix4());
 
-      const conduitMat = new THREE.ShaderMaterial({
-        vertexShader: CONDUIT_VERT,
-        fragmentShader: CONDUIT_FRAG,
-        transparent: true,
-        depthWrite: false,
-        blending: THREE.AdditiveBlending,
-        uniforms: {
-          uTime: { value: 0 },
-          uTrip: { value: 0 },
-          uReveal: { value: 0 },
-          uLightning: { value: 0 },
-          uPhase: { value: cfg.phase },
-        },
-      });
-
-      // 1. Monumental bevelled faceted outer obsidian ring
-      const outerRingGroup = new THREE.Group();
-      outerRingGroup.rotation.set(cfg.tiltX, 0, cfg.tiltZ);
-
-      const outerBody = new THREE.Mesh(
-        createBevelledRingGeometry(cfg.radius, 13.5, 11.0, 36, 0.30),
-        obsidianMat,
-      );
-      // Orient ring into the vertical-tilted cathedral plane
-      outerBody.rotation.x = Math.PI / 2;
-      outerRingGroup.add(outerBody);
-
-      // Dual recessed pulsing iridescent energy conduits along inner & outer faces
-      const innerConduit = new THREE.Mesh(
-        createBevelledRingGeometry(cfg.radius - 13.8, 1.6, 1.9, 48, 0.25),
-        conduitMat,
-      );
-      innerConduit.rotation.x = Math.PI / 2;
-      outerRingGroup.add(innerConduit);
-
-      const outerConduit = new THREE.Mesh(
-        createBevelledRingGeometry(cfg.radius + 13.6, 1.1, 1.4, 48, 0.25),
-        conduitMat,
-      );
-      outerConduit.rotation.x = Math.PI / 2;
-      outerRingGroup.add(outerConduit);
-
-      // Brutalist radial monolith buttress clamps around the perimeter (12 per ring)
-      const pylonCount = 12;
-      const pylonInst = new THREE.InstancedMesh(pylonGeo, obsidianMat, pylonCount);
-      const dummy = new THREE.Object3D();
-      for (let p = 0; p < pylonCount; p++) {
-        const a = (p / pylonCount) * Math.PI * 2;
+      // Precompute local pylon matrices around this ring's exact radius
+      const pylonLocalMatrices: THREE.Matrix4[] = [];
+      for (let p = 0; p < pylonsPerRing; p++) {
+        const a = (p / pylonsPerRing) * Math.PI * 2;
         const r = cfg.radius + 4.0;
         dummy.position.set(Math.cos(a) * r, Math.sin(a) * r, 0);
         dummy.rotation.set(0, 0, a);
         const s = p % 3 === 0 ? 1.35 : 0.92;
         dummy.scale.set(s, 1.0, s);
         dummy.updateMatrix();
-        pylonInst.setMatrixAt(p, dummy.matrix);
+        pylonLocalMatrices.push(dummy.matrix.clone());
       }
-      pylonInst.instanceMatrix.needsUpdate = true;
-      outerRingGroup.add(pylonInst);
 
-      root.add(outerRingGroup);
+      this.assemblies.push({
+        basePosition: cfg.pos.clone(),
+        radiusScale: cfg.radius / REF_RING_RADIUS,
+        tiltX: cfg.tiltX,
+        baseRotSpeedY: (0.065 + idx * 0.022) * (idx % 2 === 0 ? 1 : -1),
+        outerSpinZ: (0.16 + idx * 0.03) * (idx % 2 === 0 ? 1 : -1),
+        innerSpinX: (0.24 + idx * 0.04) * (idx % 2 === 0 ? -1 : 1),
+        pylonOffset: idx * pylonsPerRing,
+        pylonLocalMatrices,
+      });
 
-      // 2. Counter-rotating inner chamfered gimbal ring with glowing plasma channel
-      const innerGimbalGroup = new THREE.Group();
-      innerGimbalGroup.rotation.set(-cfg.tiltX * 0.7, 0.35, -cfg.tiltZ * 0.8);
-
-      const gimbalRadius = cfg.radius * 0.76;
-      const gimbalBody = new THREE.Mesh(
-        createBevelledRingGeometry(gimbalRadius, 5.8, 5.2, 24, 0.32),
-        obsidianMat,
-      );
-      gimbalBody.rotation.x = Math.PI / 2;
-      innerGimbalGroup.add(gimbalBody);
-
-      const gimbalConduit = new THREE.Mesh(
-        createBevelledRingGeometry(gimbalRadius - 5.9, 1.1, 1.3, 36, 0.25),
-        conduitMat,
-      );
-      gimbalConduit.rotation.x = Math.PI / 2;
-      innerGimbalGroup.add(gimbalConduit);
-
-      root.add(innerGimbalGroup);
-
-      // 3. Orbiting bevelled obsidian geometric shards with luminous waist conduits
-      const shards: ShardOrbit[] = [];
+      // Register orbiting bevelled obsidian geometric shards & waist conduits
       for (let k = 0; k < cfg.shards; k++) {
-        const sg = new THREE.Group();
-        const shardBody = new THREE.Mesh(shardGeo, obsidianMat);
-        const shardBand = new THREE.Mesh(shardConduitGeo, conduitMat);
-        sg.add(shardBody);
-        sg.add(shardBand);
-
         const scaleVar = 0.68 + ((k * 37 + idx * 13) % 10) * 0.075;
-        sg.scale.set(scaleVar, scaleVar * (0.9 + (k % 3) * 0.22), scaleVar);
-        root.add(sg);
-
         const angleOffset = (k / cfg.shards) * Math.PI * 2;
-        shards.push({
-          group: sg,
+        shardPhases[shardCursor++] = cfg.phase;
+        this.shards.push({
+          assemblyIndex: idx,
           angleOffset,
           orbitRadius: cfg.radius + 42 + (k % 3) * 26,
           orbitSpeed: (0.14 + (k % 4) * 0.035) * (idx % 2 === 0 ? 1 : -1),
@@ -401,21 +442,38 @@ export class Monoliths {
           verticalFreq: 0.45 + (k % 4) * 0.14,
           spinSpeed: (0.35 + (k % 3) * 0.18) * (k % 2 === 0 ? 1 : -1),
           tiltAngle: ((k % 3) - 1) * 0.22,
+          scaleX: scaleVar,
+          scaleY: scaleVar * (0.9 + (k % 3) * 0.22),
+          scaleZ: scaleVar,
         });
       }
+    }
 
-      this.group.add(root);
-      this.assemblies.push({
-        root,
-        outerRingGroup,
-        innerGimbalGroup,
-        conduitMat,
-        basePosition: cfg.pos.clone(),
-        baseRotSpeedY: (0.065 + idx * 0.022) * (idx % 2 === 0 ? 1 : -1),
-        outerSpinZ: (0.16 + idx * 0.03) * (idx % 2 === 0 ? 1 : -1),
-        innerSpinX: (0.24 + idx * 0.04) * (idx % 2 === 0 ? -1 : 1),
-        shards,
-      });
+    // Attach per-instance conduit phase attributes so every ring & shard keeps its cadence
+    outerConduitsGeo.setAttribute('aPhase', new THREE.InstancedBufferAttribute(ringPhases, 1));
+    gimbalConduitGeo.setAttribute('aPhase', new THREE.InstancedBufferAttribute(ringPhases.slice(), 1));
+    shardConduitGeo.setAttribute('aPhase', new THREE.InstancedBufferAttribute(shardPhases, 1));
+
+    this.outerRingInst = new THREE.InstancedMesh(outerBodyGeo, obsidianMat, ringCount);
+    this.outerConduitInst = new THREE.InstancedMesh(outerConduitsGeo, this.conduitMat, ringCount);
+    this.pylonInst = new THREE.InstancedMesh(pylonGeo, obsidianMat, totalPylons);
+    this.gimbalRingInst = new THREE.InstancedMesh(gimbalBodyGeo, obsidianMat, ringCount);
+    this.gimbalConduitInst = new THREE.InstancedMesh(gimbalConduitGeo, this.conduitMat, ringCount);
+    this.shardBodyInst = new THREE.InstancedMesh(shardGeo, obsidianMat, totalShards);
+    this.shardConduitInst = new THREE.InstancedMesh(shardConduitGeo, this.conduitMat, totalShards);
+
+    const allInstanced = [
+      this.outerRingInst,
+      this.outerConduitInst,
+      this.pylonInst,
+      this.gimbalRingInst,
+      this.gimbalConduitInst,
+      this.shardBodyInst,
+      this.shardConduitInst,
+    ];
+    for (let i = 0; i < allInstanced.length; i++) {
+      allInstanced[i].frustumCulled = false;
+      this.group.add(allInstanced[i]);
     }
   }
 
@@ -435,46 +493,89 @@ export class Monoliths {
     const emergenceScale = 0.42 + reveal * 0.58;
     const emergenceDrop = (1.0 - reveal) * 110.0;
 
+    // Update shared pulsing iridescent energy conduit shader uniforms
+    const uniforms = this.conduitMat.uniforms;
+    uniforms.uTime.value = time;
+    uniforms.uTrip.value = tripIntensity;
+    uniforms.uReveal.value = reveal;
+    uniforms.uLightning.value = lightningFlash;
+
     for (let i = 0; i < this.assemblies.length; i++) {
       const a = this.assemblies[i];
-      a.root.scale.setScalar(emergenceScale);
-      a.root.position.set(
+      const rootMat = this._rootMatrices[i];
+
+      this._pos.set(
         a.basePosition.x,
         a.basePosition.y - emergenceDrop + Math.sin(time * 0.45 + i * 1.4) * 12.0,
         a.basePosition.z,
       );
-      a.root.rotation.y = time * a.baseRotSpeedY;
+      this._euler.set(0, time * a.baseRotSpeedY, 0);
+      this._quat.setFromEuler(this._euler);
+      this._scale.setScalar(emergenceScale);
+      rootMat.compose(this._pos, this._quat, this._scale);
 
-      a.outerRingGroup.rotation.z = time * a.outerSpinZ;
-      a.innerGimbalGroup.rotation.x = time * a.innerSpinX;
-      a.innerGimbalGroup.rotation.z = -time * a.outerSpinZ * 1.35;
+      // 1. Outer bevelled ring + dual energy conduits + 12 radial pylons
+      this._pos.set(0, 0, 0);
+      this._euler.set(a.tiltX, 0, time * a.outerSpinZ);
+      this._quat.setFromEuler(this._euler);
+      this._scale.set(1, 1, 1);
+      this._localMat.compose(this._pos, this._quat, this._scale);
+      this._outerMat.multiplyMatrices(rootMat, this._localMat);
 
-      // Update pulsing iridescent energy conduit shader uniforms
-      a.conduitMat.uniforms.uTime.value = time;
-      a.conduitMat.uniforms.uTrip.value = tripIntensity;
-      a.conduitMat.uniforms.uReveal.value = reveal;
-      a.conduitMat.uniforms.uLightning.value = lightningFlash;
+      this._ringScaleMat.makeScale(a.radiusScale, a.radiusScale, a.radiusScale);
+      this._instMat.multiplyMatrices(this._outerMat, this._ringScaleMat);
+      this.outerRingInst.setMatrixAt(i, this._instMat);
+      this.outerConduitInst.setMatrixAt(i, this._instMat);
 
-      // Update orbiting geometric obsidian shards (zero heap allocations)
-      const shards = a.shards;
-      for (let k = 0; k < shards.length; k++) {
-        const s = shards[k];
-        const theta = s.angleOffset + time * s.orbitSpeed;
-        const cosT = Math.cos(theta);
-        const sinT = Math.sin(theta);
-        const bob = Math.sin(time * s.verticalFreq + s.angleOffset * 2.0) * s.verticalAmp;
-
-        s.group.position.set(
-          cosT * s.orbitRadius,
-          s.verticalOffset + bob + sinT * s.orbitRadius * Math.sin(s.tiltAngle),
-          sinT * s.orbitRadius,
-        );
-        s.group.rotation.set(
-          s.tiltAngle * 0.6,
-          time * s.spinSpeed + s.angleOffset,
-          Math.cos(theta) * 0.18,
-        );
+      const pylons = a.pylonLocalMatrices;
+      for (let p = 0; p < pylons.length; p++) {
+        this._instMat.multiplyMatrices(this._outerMat, pylons[p]);
+        this.pylonInst.setMatrixAt(a.pylonOffset + p, this._instMat);
       }
+
+      // 2. Counter-rotating inner chamfered gimbal ring + plasma conduit
+      this._euler.set(time * a.innerSpinX, 0.35, -time * a.outerSpinZ * 1.35);
+      this._quat.setFromEuler(this._euler);
+      this._localMat.compose(this._pos, this._quat, this._scale);
+      this._gimbalMat.multiplyMatrices(rootMat, this._localMat);
+      this._instMat.multiplyMatrices(this._gimbalMat, this._ringScaleMat);
+      this.gimbalRingInst.setMatrixAt(i, this._instMat);
+      this.gimbalConduitInst.setMatrixAt(i, this._instMat);
     }
+
+    // 3. All 36 orbiting geometric obsidian shards & waist conduits (zero heap allocations)
+    for (let k = 0; k < this.shards.length; k++) {
+      const s = this.shards[k];
+      const theta = s.angleOffset + time * s.orbitSpeed;
+      const cosT = Math.cos(theta);
+      const sinT = Math.sin(theta);
+      const bob = Math.sin(time * s.verticalFreq + s.angleOffset * 2.0) * s.verticalAmp;
+
+      this._pos.set(
+        cosT * s.orbitRadius,
+        s.verticalOffset + bob + sinT * s.orbitRadius * Math.sin(s.tiltAngle),
+        sinT * s.orbitRadius,
+      );
+      this._euler.set(
+        s.tiltAngle * 0.6,
+        time * s.spinSpeed + s.angleOffset,
+        Math.cos(theta) * 0.18,
+      );
+      this._quat.setFromEuler(this._euler);
+      this._scale.set(s.scaleX, s.scaleY, s.scaleZ);
+      this._localMat.compose(this._pos, this._quat, this._scale);
+
+      this._instMat.multiplyMatrices(this._rootMatrices[s.assemblyIndex], this._localMat);
+      this.shardBodyInst.setMatrixAt(k, this._instMat);
+      this.shardConduitInst.setMatrixAt(k, this._instMat);
+    }
+
+    this.outerRingInst.instanceMatrix.needsUpdate = true;
+    this.outerConduitInst.instanceMatrix.needsUpdate = true;
+    this.pylonInst.instanceMatrix.needsUpdate = true;
+    this.gimbalRingInst.instanceMatrix.needsUpdate = true;
+    this.gimbalConduitInst.instanceMatrix.needsUpdate = true;
+    this.shardBodyInst.instanceMatrix.needsUpdate = true;
+    this.shardConduitInst.instanceMatrix.needsUpdate = true;
   }
 }

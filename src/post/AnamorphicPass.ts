@@ -14,6 +14,9 @@ const ANAMORPHIC_VERT = /* glsl */ `
 const ANAMORPHIC_EXTRACT_FRAG = /* glsl */ `
   uniform sampler2D tDiffuse;
   uniform vec2 uInvSrcSize;
+  uniform vec2 uSrcUvScale;
+  uniform vec2 uSrcMinUv;
+  uniform vec2 uSrcMaxUv;
   uniform float uThreshold;
   uniform float uKnee;
   uniform float uTrip;
@@ -24,16 +27,17 @@ const ANAMORPHIC_EXTRACT_FRAG = /* glsl */ `
   }
 
   vec3 sampleSanitised(vec2 uv) {
-    vec3 c = texture2D(tDiffuse, clamp(uv, vec2(0.0005), vec2(0.9995))).rgb;
+    vec3 c = texture2D(tDiffuse, clamp(uv, uSrcMinUv, uSrcMaxUv)).rgb;
     return vec3(sanitiseVal(c.r), sanitiseVal(c.g), sanitiseVal(c.b));
   }
 
   void main() {
     // 3-tap vertical tent prefilter stops thin specular highlights flickering during pitch/roll
+    vec2 centerUv = vUv * uSrcUvScale;
     vec2 dy = vec2(0.0, uInvSrcSize.y * 1.25);
-    vec3 c0 = sampleSanitised(vUv);
-    vec3 cUp = sampleSanitised(vUv + dy);
-    vec3 cDn = sampleSanitised(vUv - dy);
+    vec3 c0 = sampleSanitised(centerUv);
+    vec3 cUp = sampleSanitised(centerUv + dy);
+    vec3 cDn = sampleSanitised(centerUv - dy);
     vec3 col = c0 * 0.5 + (cUp + cDn) * 0.25;
 
     float lum = dot(col, vec3(0.2126, 0.7152, 0.0722));
@@ -70,6 +74,8 @@ const ANAMORPHIC_EXTRACT_FRAG = /* glsl */ `
 const ANAMORPHIC_BLUR_FRAG = /* glsl */ `
   uniform sampler2D tDiffuse;
   uniform vec2 uTexelSize;
+  uniform vec2 uUvScale;
+  uniform vec2 uBackingHalfTexel;
   uniform float uStride;
   uniform float uChromaSpread;
   varying vec2 vUv;
@@ -79,10 +85,9 @@ const ANAMORPHIC_BLUR_FRAG = /* glsl */ `
   }
 
   vec3 sampleSafe(vec2 uv, vec2 fadeMargin) {
-    vec2 halfTexel = uTexelSize * 0.5;
-    vec2 minUv = clamp(halfTexel, vec2(1e-4), vec2(0.49));
-    vec2 maxUv = vec2(1.0) - minUv;
-    vec2 safeUv = clamp(uv, minUv, maxUv);
+    vec2 minUv = clamp(uBackingHalfTexel, vec2(1e-4), vec2(0.49));
+    vec2 maxUv = max(uUvScale - minUv, minUv);
+    vec2 safeUv = clamp(uv * uUvScale, minUv, maxUv);
 
     // Smooth boundary falloff prevents hard vertical brightness steps when wide-stride
     // horizontal blur taps cross the viewport margin (Metal/ANGLE safe, non-inverted smoothstep).
@@ -136,6 +141,10 @@ const ANAMORPHIC_COMPOSITE_FRAG = /* glsl */ `
   uniform sampler2D tDiffuse;
   uniform sampler2D tCoreStreak;
   uniform sampler2D tWideStreak;
+  uniform vec2 uSrcUvScale;
+  uniform vec2 uSrcHalfTexel;
+  uniform vec2 uStreakUvScale;
+  uniform vec2 uStreakHalfTexel;
   uniform float uIntensity;
   uniform float uCoreWeight;
   uniform float uWideWeight;
@@ -150,10 +159,13 @@ const ANAMORPHIC_COMPOSITE_FRAG = /* glsl */ `
   }
 
   void main() {
-    vec4 baseTex = texture2D(tDiffuse, vUv);
+    vec2 srcUv = clamp(vUv * uSrcUvScale, uSrcHalfTexel, max(uSrcUvScale - uSrcHalfTexel, uSrcHalfTexel));
+    vec2 streakUv = clamp(vUv * uStreakUvScale, uStreakHalfTexel, max(uStreakUvScale - uStreakHalfTexel, uStreakHalfTexel));
+
+    vec4 baseTex = texture2D(tDiffuse, srcUv);
     vec3 baseCol = sanitiseVec3(baseTex.rgb);
-    vec3 coreStreak = sanitiseVec3(texture2D(tCoreStreak, vUv).rgb);
-    vec3 wideStreak = sanitiseVec3(texture2D(tWideStreak, vUv).rgb);
+    vec3 coreStreak = sanitiseVec3(texture2D(tCoreStreak, streakUv).rgb);
+    vec3 wideStreak = sanitiseVec3(texture2D(tWideStreak, streakUv).rgb);
 
     // Subtle soft horizontal taper right at the extreme viewport borders so streaks breathe naturally
     float borderDist = abs(vUv.x - 0.5) * 2.0;
@@ -197,6 +209,10 @@ export class AnamorphicPass extends Pass {
   public tripIntensity = 0;
   public shockIntensity = 0;
   public readonly compositeToTarget: boolean;
+  /** Active UV scale of coreStreakTexture / wideStreakTexture when DRS renderScale < 1.0. */
+  public readonly uvScale = new THREE.Vector2(1, 1);
+  /** Half-texel size of the backing streak targets for bilinear edge clamping. */
+  public readonly halfTexel = new THREE.Vector2(0.0005, 0.0005);
 
   private readonly rtCore: THREE.WebGLRenderTarget;
   private readonly rtPing: THREE.WebGLRenderTarget;
@@ -206,6 +222,7 @@ export class AnamorphicPass extends Pass {
   private readonly blurMaterial: THREE.ShaderMaterial;
   private readonly compositeMaterial: THREE.ShaderMaterial | null;
   private readonly fsQuad: FullScreenQuad;
+  private _renderScale = 1.0;
 
   private readonly _clearColor = new THREE.Color(0, 0, 0);
   private readonly _oldClearColor = new THREE.Color();
@@ -250,6 +267,9 @@ export class AnamorphicPass extends Pass {
       uniforms: {
         tDiffuse: { value: null },
         uInvSrcSize: { value: new THREE.Vector2(1 / safeW, 1 / safeH) },
+        uSrcUvScale: { value: new THREE.Vector2(1, 1) },
+        uSrcMinUv: { value: new THREE.Vector2(0.5 / safeW, 0.5 / safeH) },
+        uSrcMaxUv: { value: new THREE.Vector2(1 - 0.5 / safeW, 1 - 0.5 / safeH) },
         uThreshold: { value: this.threshold },
         uKnee: { value: this.knee },
         uTrip: { value: 0 },
@@ -265,6 +285,8 @@ export class AnamorphicPass extends Pass {
       uniforms: {
         tDiffuse: { value: null },
         uTexelSize: { value: new THREE.Vector2(1 / streakW, 1 / streakH) },
+        uUvScale: { value: new THREE.Vector2(1, 1) },
+        uBackingHalfTexel: { value: new THREE.Vector2(0.5 / streakW, 0.5 / streakH) },
         uStride: { value: 1.0 },
         uChromaSpread: { value: 0.35 },
       },
@@ -281,6 +303,10 @@ export class AnamorphicPass extends Pass {
             tDiffuse: { value: null },
             tCoreStreak: { value: this.rtCore.texture },
             tWideStreak: { value: this.rtPing.texture },
+            uSrcUvScale: { value: new THREE.Vector2(1, 1) },
+            uSrcHalfTexel: { value: new THREE.Vector2(0.5 / safeW, 0.5 / safeH) },
+            uStreakUvScale: { value: new THREE.Vector2(1, 1) },
+            uStreakHalfTexel: { value: new THREE.Vector2(0.5 / streakW, 0.5 / streakH) },
             uIntensity: { value: this.intensity },
             uCoreWeight: { value: this.coreWeight },
             uWideWeight: { value: this.wideWeight },
@@ -322,7 +348,36 @@ export class AnamorphicPass extends Pass {
     this.rtPong.setSize(streakW, streakH);
 
     (this.extractMaterial.uniforms.uInvSrcSize.value as THREE.Vector2).set(1 / safeW, 1 / safeH);
-    (this.blurMaterial.uniforms.uTexelSize.value as THREE.Vector2).set(1 / streakW, 1 / streakH);
+    this.applyRenderScale();
+  }
+
+  /**
+   * Scales active streak viewports & UV bounds on pre-allocated render targets
+   * without reallocating WebGLRenderTarget textures mid-flight.
+   */
+  public setRenderScale(scale: number): void {
+    this._renderScale = Number.isFinite(scale) ? THREE.MathUtils.clamp(scale, 0.5, 1.0) : 1.0;
+    this.applyRenderScale();
+  }
+
+  private applyRenderScale(): void {
+    const fullW = Math.max(1, this.rtCore.width);
+    const fullH = Math.max(1, this.rtCore.height);
+    const activeW = Math.max(1, Math.min(fullW, Math.round(fullW * this._renderScale)));
+    const activeH = Math.max(1, Math.min(fullH, Math.round(fullH * this._renderScale)));
+    const scaled = activeW < fullW || activeH < fullH;
+
+    for (const rt of [this.rtCore, this.rtPing, this.rtPong]) {
+      rt.viewport.set(0, 0, activeW, activeH);
+      rt.scissor.set(0, 0, activeW, activeH);
+      rt.scissorTest = scaled;
+    }
+
+    this.uvScale.set(activeW / fullW, activeH / fullH);
+    this.halfTexel.set(0.5 / fullW, 0.5 / fullH);
+    (this.blurMaterial.uniforms.uTexelSize.value as THREE.Vector2).set(1 / activeW, 1 / activeH);
+    (this.blurMaterial.uniforms.uUvScale.value as THREE.Vector2).copy(this.uvScale);
+    (this.blurMaterial.uniforms.uBackingHalfTexel.value as THREE.Vector2).copy(this.halfTexel);
   }
 
   public override render(
@@ -336,15 +391,26 @@ export class AnamorphicPass extends Pass {
     renderer.autoClear = false;
     renderer.setClearColor(this._clearColor, 0);
 
+    const srcFullW = Math.max(1, readBuffer.width);
+    const srcFullH = Math.max(1, readBuffer.height);
+    const srcUvX = Math.min(1, Math.max(1, readBuffer.viewport.z) / srcFullW);
+    const srcUvY = Math.min(1, Math.max(1, readBuffer.viewport.w) / srcFullH);
+    const srcHalfTexX = 0.5 / srcFullW;
+    const srcHalfTexY = 0.5 / srcFullH;
+
     // 1. Extract bright highlights into rtPong (anamorphic quarter-pixel buffer)
-    this.extractMaterial.uniforms.tDiffuse.value = readBuffer.texture;
-    (this.extractMaterial.uniforms.uInvSrcSize.value as THREE.Vector2).set(
-      1 / Math.max(1, readBuffer.width),
-      1 / Math.max(1, readBuffer.height),
+    const extUniforms = this.extractMaterial.uniforms;
+    extUniforms.tDiffuse.value = readBuffer.texture;
+    (extUniforms.uInvSrcSize.value as THREE.Vector2).set(1 / srcFullW, 1 / srcFullH);
+    (extUniforms.uSrcUvScale.value as THREE.Vector2).set(srcUvX, srcUvY);
+    (extUniforms.uSrcMinUv.value as THREE.Vector2).set(srcHalfTexX, srcHalfTexY);
+    (extUniforms.uSrcMaxUv.value as THREE.Vector2).set(
+      Math.max(srcHalfTexX, srcUvX - srcHalfTexX),
+      Math.max(srcHalfTexY, srcUvY - srcHalfTexY),
     );
-    this.extractMaterial.uniforms.uThreshold.value = this.threshold;
-    this.extractMaterial.uniforms.uKnee.value = this.knee;
-    this.extractMaterial.uniforms.uTrip.value = this.tripIntensity;
+    extUniforms.uThreshold.value = this.threshold;
+    extUniforms.uKnee.value = this.knee;
+    extUniforms.uTrip.value = this.tripIntensity;
     this.fsQuad.material = this.extractMaterial;
     renderer.setRenderTarget(this.rtPong);
     renderer.clear(true, false, false);
@@ -386,12 +452,20 @@ export class AnamorphicPass extends Pass {
 
     // 3. Optional standalone full-res composite (skipped when fused into PostPipeline final pass)
     if (this.compositeMaterial !== null) {
-      this.compositeMaterial.uniforms.tDiffuse.value = readBuffer.texture;
-      this.compositeMaterial.uniforms.tCoreStreak.value = this.rtCore.texture;
-      this.compositeMaterial.uniforms.tWideStreak.value = this.rtPing.texture;
-      this.compositeMaterial.uniforms.uIntensity.value = this.intensity;
-      this.compositeMaterial.uniforms.uCoreWeight.value = this.coreWeight;
-      this.compositeMaterial.uniforms.uWideWeight.value = this.wideWeight;
+      const compUniforms = this.compositeMaterial.uniforms;
+      compUniforms.tDiffuse.value = readBuffer.texture;
+      compUniforms.tCoreStreak.value = this.rtCore.texture;
+      compUniforms.tWideStreak.value = this.rtPing.texture;
+      (compUniforms.uSrcUvScale.value as THREE.Vector2).set(srcUvX, srcUvY);
+      (compUniforms.uSrcHalfTexel.value as THREE.Vector2).set(srcHalfTexX, srcHalfTexY);
+      (compUniforms.uStreakUvScale.value as THREE.Vector2).copy(this.uvScale);
+      (compUniforms.uStreakHalfTexel.value as THREE.Vector2).set(
+        0.5 / Math.max(1, this.rtCore.width),
+        0.5 / Math.max(1, this.rtCore.height),
+      );
+      compUniforms.uIntensity.value = this.intensity;
+      compUniforms.uCoreWeight.value = this.coreWeight;
+      compUniforms.uWideWeight.value = this.wideWeight;
       this.fsQuad.material = this.compositeMaterial;
 
       if (this.renderToScreen) {

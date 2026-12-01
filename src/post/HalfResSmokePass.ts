@@ -30,15 +30,29 @@ const COMPOSITE_FRAG = /* glsl */ `
   uniform sampler2D tScene;
   uniform sampler2D tSceneDepth;
   uniform sampler2D tSmoke;
+  uniform vec2 uSceneUvScale;
+  uniform vec2 uSceneHalfTexel;
+  uniform vec2 uSmokeUvScale;
+  uniform vec2 uSmokeHalfTexel;
   uniform float uHasSmoke;
   varying vec2 vUv;
   void main() {
-    vec4 sceneCol = texture2D(tScene, vUv);
-    vec4 smoke = uHasSmoke > 0.5 ? texture2D(tSmoke, vUv) : vec4(0.0);
+    vec2 sceneUv = clamp(
+      vUv * uSceneUvScale,
+      uSceneHalfTexel,
+      max(uSceneUvScale - uSceneHalfTexel, uSceneHalfTexel)
+    );
+    vec2 smokeUv = clamp(
+      vUv * uSmokeUvScale,
+      uSmokeHalfTexel,
+      max(uSmokeUvScale - uSmokeHalfTexel, uSmokeHalfTexel)
+    );
+    vec4 sceneCol = texture2D(tScene, sceneUv);
+    vec4 smoke = uHasSmoke > 0.5 ? texture2D(tSmoke, smokeUv) : vec4(0.0);
     smoke.a = clamp(smoke.a, 0.0, 1.0);
     smoke.rgb = max(smoke.rgb, vec3(0.0));
     gl_FragColor = vec4(sceneCol.rgb * (1.0 - smoke.a) + smoke.rgb, sceneCol.a);
-    gl_FragDepth = texture2D(tSceneDepth, vUv).r;
+    gl_FragDepth = texture2D(tSceneDepth, sceneUv).r;
   }
 `;
 
@@ -53,6 +67,9 @@ export class HalfResSmokePass extends Pass {
   private overlay: THREE.Object3D[] = [];
   private active = false;
   private resScale = 0.5;
+  private renderScale = 1.0;
+  private readonly sceneUvScale = new THREE.Vector2(1, 1);
+  private readonly smokeUvScale = new THREE.Vector2(1, 1);
   private fullWidth: number;
   private fullHeight: number;
   private readonly clearColor = new THREE.Color();
@@ -63,10 +80,12 @@ export class HalfResSmokePass extends Pass {
     this.camera = camera;
     this.needsSwap = true;
     this.enabled = false;
-    this.fullWidth = width;
-    this.fullHeight = height;
+    this.fullWidth = Math.max(1, Math.round(width));
+    this.fullHeight = Math.max(1, Math.round(height));
 
-    this.smokeRT = new THREE.WebGLRenderTarget(Math.max(1, width >> 1), Math.max(1, height >> 1), {
+    const smokeW = Math.max(1, this.fullWidth >> 1);
+    const smokeH = Math.max(1, this.fullHeight >> 1);
+    this.smokeRT = new THREE.WebGLRenderTarget(smokeW, smokeH, {
       type: THREE.HalfFloatType,
       depthBuffer: false,
       minFilter: THREE.LinearFilter,
@@ -80,6 +99,10 @@ export class HalfResSmokePass extends Pass {
         tScene: { value: null },
         tSceneDepth: { value: null },
         tSmoke: { value: this.smokeRT.texture },
+        uSceneUvScale: { value: new THREE.Vector2(1, 1) },
+        uSceneHalfTexel: { value: new THREE.Vector2(0.5 / this.fullWidth, 0.5 / this.fullHeight) },
+        uSmokeUvScale: { value: new THREE.Vector2(1, 1) },
+        uSmokeHalfTexel: { value: new THREE.Vector2(0.5 / smokeW, 0.5 / smokeH) },
         uHasSmoke: { value: 0 },
       },
       depthTest: false,
@@ -164,12 +187,49 @@ export class HalfResSmokePass extends Pass {
   }
 
   public setSize(width: number, height: number): void {
-    this.fullWidth = width;
-    this.fullHeight = height;
+    this.fullWidth = Math.max(1, Math.round(width));
+    this.fullHeight = Math.max(1, Math.round(height));
     this.smokeRT.setSize(
-      Math.max(1, Math.round(width * this.resScale)),
-      Math.max(1, Math.round(height * this.resScale)),
+      Math.max(1, Math.round(this.fullWidth * this.resScale)),
+      Math.max(1, Math.round(this.fullHeight * this.resScale)),
     );
+    this.applyRenderScale();
+  }
+
+  /**
+   * Scales active smoke viewport & UV bounds on the pre-allocated target without
+   * reallocating WebGLRenderTarget textures mid-flight.
+   */
+  public setRenderScale(scale: number, sceneUvScaleX?: number, sceneUvScaleY?: number): void {
+    this.renderScale = Number.isFinite(scale) ? THREE.MathUtils.clamp(scale, 0.5, 1.0) : 1.0;
+    this.sceneUvScale.set(
+      sceneUvScaleX !== undefined && Number.isFinite(sceneUvScaleX)
+        ? THREE.MathUtils.clamp(sceneUvScaleX, 0.01, 1.0)
+        : this.renderScale,
+      sceneUvScaleY !== undefined && Number.isFinite(sceneUvScaleY)
+        ? THREE.MathUtils.clamp(sceneUvScaleY, 0.01, 1.0)
+        : this.renderScale,
+    );
+    this.applyRenderScale();
+  }
+
+  private applyRenderScale(): void {
+    const fullW = Math.max(1, this.smokeRT.width);
+    const fullH = Math.max(1, this.smokeRT.height);
+    const activeW = Math.max(1, Math.min(fullW, Math.round(fullW * this.renderScale)));
+    const activeH = Math.max(1, Math.min(fullH, Math.round(fullH * this.renderScale)));
+    const scaled = activeW < fullW || activeH < fullH;
+
+    this.smokeRT.viewport.set(0, 0, activeW, activeH);
+    this.smokeRT.scissor.set(0, 0, activeW, activeH);
+    this.smokeRT.scissorTest = scaled;
+    this.smokeUvScale.set(activeW / fullW, activeH / fullH);
+
+    const u = this.compositeMat.uniforms;
+    (u.uSceneUvScale.value as THREE.Vector2).copy(this.sceneUvScale);
+    (u.uSceneHalfTexel.value as THREE.Vector2).set(0.5 / this.fullWidth, 0.5 / this.fullHeight);
+    (u.uSmokeUvScale.value as THREE.Vector2).copy(this.smokeUvScale);
+    (u.uSmokeHalfTexel.value as THREE.Vector2).set(0.5 / fullW, 0.5 / fullH);
   }
 
   /**
@@ -202,13 +262,24 @@ export class HalfResSmokePass extends Pass {
     renderer.getClearColor(this.clearColor);
     const prevClearAlpha = renderer.getClearAlpha();
 
+    const sceneFullW = Math.max(1, readBuffer.width);
+    const sceneFullH = Math.max(1, readBuffer.height);
+    const sceneActiveW = Math.max(1, readBuffer.viewport.z);
+    const sceneActiveH = Math.max(1, readBuffer.viewport.w);
+    const sceneUvX = Math.min(1, sceneActiveW / sceneFullW);
+    const sceneUvY = Math.min(1, sceneActiveH / sceneFullH);
+
+    const smokeActiveW = Math.max(1, this.smokeRT.viewport.z);
+    const smokeActiveH = Math.max(1, this.smokeRT.viewport.w);
+
     try {
       // Puffs with the debug layer off sit on layer 31; treat them as absent.
       const hasSmoke = puffMesh.visible && puffMesh.layers.isEnabled(SMOKE_LAYER);
       if (hasSmoke) {
         const u = puffMat.uniforms;
         u.tSceneDepth.value = readBuffer.depthTexture;
-        (u.uInvTargetSize.value as THREE.Vector2).set(1 / this.smokeRT.width, 1 / this.smokeRT.height);
+        // Map smoke gl_FragCoord.xy in [0, smokeActive] directly into scene depth UV [0, sceneUv]
+        (u.uInvTargetSize.value as THREE.Vector2).set(sceneUvX / smokeActiveW, sceneUvY / smokeActiveH);
         (u.uCameraNearFar.value as THREE.Vector2).set(camera.near, camera.far);
 
         renderer.setRenderTarget(this.smokeRT);
@@ -219,9 +290,17 @@ export class HalfResSmokePass extends Pass {
         renderer.render(this.scene, camera);
       }
 
-      this.compositeMat.uniforms.tScene.value = readBuffer.texture;
-      this.compositeMat.uniforms.tSceneDepth.value = readBuffer.depthTexture;
-      this.compositeMat.uniforms.uHasSmoke.value = hasSmoke ? 1 : 0;
+      const cu = this.compositeMat.uniforms;
+      cu.tScene.value = readBuffer.texture;
+      cu.tSceneDepth.value = readBuffer.depthTexture;
+      (cu.uSceneUvScale.value as THREE.Vector2).set(sceneUvX, sceneUvY);
+      (cu.uSceneHalfTexel.value as THREE.Vector2).set(0.5 / sceneFullW, 0.5 / sceneFullH);
+      (cu.uSmokeUvScale.value as THREE.Vector2).copy(this.smokeUvScale);
+      (cu.uSmokeHalfTexel.value as THREE.Vector2).set(
+        0.5 / Math.max(1, this.smokeRT.width),
+        0.5 / Math.max(1, this.smokeRT.height),
+      );
+      cu.uHasSmoke.value = hasSmoke ? 1 : 0;
 
       renderer.setRenderTarget(this.renderToScreen ? null : writeBuffer);
       renderer.autoClear = true;
