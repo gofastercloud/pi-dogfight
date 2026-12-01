@@ -147,6 +147,8 @@ export class DogfightChoreography {
 
   public currentTime = 0;
   public timeScale = 1.0;
+  /** Timeline time the jets were last posed at; the camera frames that same instant. */
+  private poseTime = 0;
   public autoTripIntensity = 0;
   public stormIntensity = 0;
   public speedIntensity = 0;
@@ -363,6 +365,15 @@ export class DogfightChoreography {
 
     this.banditCurves = [cW1, cW2, cW3, cW4, cAce];
 
+    // getPointAt() maps distance to curve parameter through a piecewise-linear arc-length
+    // table. three.js defaults to 200 entries, which over the 7.6 km hero path leaves a
+    // speed step every ~0.44 s (accel spikes up to ~2,900 m/s²): the jets visibly surge
+    // along their path. 4,000 entries brings the spikes down to the path's real curvature.
+    for (const curve of [this.heroCurve, this.idleHeroCurve, ...this.banditCurves]) {
+      curve.arcLengthDivisions = 4000;
+      curve.updateArcLengths();
+    }
+
     // Pre-compute exact nominal kill anchors for paused scrubbing / supernova framing
     this.sampleBanditAt(1, KILL_TIME_W2, this._w2KillPos, this._fwd);
     this.sampleBanditAt(4, 69.25, this._supernovaFocus, this._fwd);
@@ -514,6 +525,7 @@ export class DogfightChoreography {
   }
 
   private updateJetPoses(t: number, motionDt: number, realTime: number, tripIntensity: number): void {
+    this.poseTime = t;
     const uHero = THREE.MathUtils.clamp(t / TOTAL_DURATION, 0, 1);
     const pos = this._pos;
     const fwd = this._fwd;
@@ -1117,7 +1129,9 @@ export class DogfightChoreography {
     isPreLaunchIdle: boolean,
   ): void {
     const ctx = this._camCtx;
-    ctx.time = this.currentTime;
+    // Use the pose time, not currentTime (already advanced this frame), so shot offsets and
+    // hard cuts line up with where the jets actually are on screen.
+    ctx.time = this.poseTime;
     ctx.realTime = realTime;
     ctx.dt = dt;
     ctx.mode = mode;

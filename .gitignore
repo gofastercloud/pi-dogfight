@@ -7,3 +7,5 @@ playwright-report/
 .vite/
 .agency/
 .worktrees/
+perf-captures/
+.claude/launch.json

@@ -4,6 +4,7 @@ import { RenderPass } from 'three/examples/jsm/postprocessing/RenderPass.js';
 import { ShaderPass } from 'three/examples/jsm/postprocessing/ShaderPass.js';
 import { AnamorphicPass } from './AnamorphicPass';
 import { DualKawaseBloom } from './DualKawaseBloom';
+import { HalfResSmokePass } from './HalfResSmokePass';
 
 const CINEMA_LSD_FINAL_SHADER = {
   uniforms: {
@@ -397,6 +398,7 @@ export class PostPipeline {
   public readonly bloomPass: DualKawaseBloom;
   public readonly anamorphicPass: AnamorphicPass;
   public readonly finalPass: ShaderPass;
+  public readonly smokePass: HalfResSmokePass;
 
   private readonly _renderer: THREE.WebGLRenderer;
   private readonly _camera: THREE.PerspectiveCamera;
@@ -431,10 +433,16 @@ export class PostPipeline {
     const rt = new THREE.WebGLRenderTarget(w, h, {
       type: THREE.HalfFloatType,
       samples: Math.min(2, renderer.capabilities.maxSamples),
+      // Resolved scene depth: soft depth test for the half-res smoke pass
+      depthTexture: new THREE.DepthTexture(w, h),
     });
 
     this.composer = new EffectComposer(renderer, rt);
     this.composer.addPass(new RenderPass(scene, camera));
+
+    // 0. Half-resolution explosion smoke composite (disabled until attachSmoke binds the puff layer)
+    this.smokePass = new HalfResSmokePass(scene, camera, w * dpr, h * dpr);
+    this.composer.addPass(this.smokePass);
 
     // 1. 4-level Dual-Kawase HDR bloom pyramid (sanitises NaN/Inf pre-downsample; no full-res write)
     this.bloomPass = new DualKawaseBloom(w, h, {
@@ -470,11 +478,18 @@ export class PostPipeline {
     this.composer.addPass(this.finalPass);
   }
 
+  /** Route the puff layer through the half-res smoke pass (call once the VFX are in the scene). */
+  public attachSmoke(puffMesh: THREE.Mesh): void {
+    this.smokePass.attach(puffMesh);
+    this.smokePass.prime(this._renderer);
+  }
+
   public setSize(w: number, h: number): void {
     const safeW = Math.max(1, w);
     const safeH = Math.max(1, h);
     const dpr = this._renderer.getPixelRatio();
     this.composer.setSize(safeW, safeH);
+    this.smokePass.prime(this._renderer);
     (this.finalPass.uniforms.uResolution.value as THREE.Vector2).set(safeW * dpr, safeH * dpr);
     this.finalPass.uniforms.uAspect.value = safeW / safeH;
   }

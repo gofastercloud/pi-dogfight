@@ -30,8 +30,22 @@ const KINEMATIC_HELPERS_GLSL = /* glsl */ `
   }
 `;
 
+// Puff overdraw guards (see PUFF_VERT). Radii are camera distance in puff radii; caps are
+// on-screen radius as a fraction of half the viewport height.
+const PUFF_NEAR_INNER_RADII = 0.6;
+const PUFF_NEAR_OUTER_RADII = 1.6;
+const PUFF_SIZE_CAP_START = 0.45;
+const PUFF_SIZE_CAP_END = 0.9;
+// Puffs ending at least this big (world units) are explosion smoke/fireball, not gun or exhaust smoke.
+const LARGE_PUFF_END_SCALE = 24;
+
 const PUFF_VERT = /* glsl */ `
   uniform float uSimTime;
+  // Overdraw guards (perf): puffs that would cover a large share of the screen, or that
+  // the camera is inside, are faded out and culled before rasterisation.
+  uniform float uNearFade;   // 0 = off, 1 = fade by camera distance in puff radii
+  uniform vec2 uNearRadii;   // (inner, outer) camera distance in puff radii: culled -> fully visible
+  uniform vec2 uSizeCap;     // (start, end) on-screen radius / half viewport height; end <= 0 disables
 
   attribute vec3 aSpawnPos;
   attribute vec3 aSpawnVel;
@@ -95,6 +109,31 @@ const PUFF_VERT = /* glsl */ `
     float dQuad = dragQuad(drag, age);
     vec3 center = aSpawnPos + aSpawnVel * dLin + vec3(0.0, buoyancy * dQuad, 0.0);
 
+    // On-screen radius (fraction of half viewport height) is DPR-independent, so the cap behaves the same in DRS AUTO and NATIVE.
+    float radius = 0.5 * scale;
+    float overdrawFade = 1.0;
+    if (uNearFade > 0.5) {
+      float camDist = length(cameraPosition - center);
+      overdrawFade *= smoothstep(uNearRadii.x * radius, uNearRadii.y * radius, camDist);
+    }
+    if (uSizeCap.y > 0.0) {
+      float viewDepth = -(viewMatrix * vec4(center, 1.0)).z;
+      // Centre behind (or on) the camera plane with the camera this close always covers the screen
+      float screenFrac = viewDepth > 1e-3 ? radius * projectionMatrix[1][1] / viewDepth : 1e6;
+      overdrawFade *= 1.0 - smoothstep(uSizeCap.x, uSizeCap.y, screenFrac);
+    }
+    if (overdrawFade < 0.02) {
+      gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+      vLocalPos = vec2(2.0);
+      vWorldCenter = vec3(0.0);
+      vMeta = vec4(1.0, 0.0, 0.0, 0.0);
+      vColorAlpha = vec4(0.0);
+      vCamRight = vec3(1.0, 0.0, 0.0);
+      vCamUp = vec3(0.0, 1.0, 0.0);
+      vCamForward = vec3(0.0, 0.0, 1.0);
+      return;
+    }
+
     float cool = 1.0 - invT * invT * invT;
     float temp = mix(aPuffScaleTemp.z, aPuffScaleTemp.w, cool);
     float angle = aPuffKinematics.z + aPuffKinematics.w * age;
@@ -113,7 +152,7 @@ const PUFF_VERT = /* glsl */ `
     vLocalPos = position.xy * 2.0;
     vWorldCenter = center;
     vMeta = vec4(lifeT, temp, angle, aSeed);
-    vColorAlpha = aColorAlpha;
+    vColorAlpha = vec4(aColorAlpha.rgb, aColorAlpha.a * overdrawFade);
     vCamRight = rotRight;
     vCamUp = rotUp;
     vCamForward = camForward;
@@ -129,6 +168,18 @@ const PUFF_FRAG = /* glsl */ `
   uniform vec3 uFlashPos;
   uniform vec3 uFlashColor;
   uniform float uFlashIntensity;
+  // Off-screen (half-res) mode: soft depth test against the resolved scene depth, premultiplied output
+  uniform float uOffscreen;
+  uniform sampler2D tSceneDepth;
+  uniform vec2 uInvTargetSize;
+  uniform vec2 uCameraNearFar;
+  uniform float uSoftRange;
+
+  float linearDepth(float d) {
+    float n = uCameraNearFar.x;
+    float f = uCameraNearFar.y;
+    return (n * f) / max(f - d * (f - n), 1e-6);
+  }
 
   varying vec2 vLocalPos;
   varying vec3 vWorldCenter;
@@ -149,27 +200,38 @@ const PUFF_FRAG = /* glsl */ `
     return fract(p.x * p.y);
   }
 
-  float noise2(vec2 p) {
+  // Value noise with analytic gradient: (value, d/dp.x, d/dp.y). Same lattice/hash as noise2.
+  vec3 noise2d(vec2 p) {
     vec2 i = floor(p);
     vec2 f = fract(p);
-    f = f * f * (3.0 - 2.0 * f);
+    vec2 u = f * f * (3.0 - 2.0 * f);
+    vec2 du = 6.0 * f * (1.0 - f);
     float a = hash21(i);
     float b = hash21(i + vec2(1.0, 0.0));
     float c = hash21(i + vec2(0.0, 1.0));
     float d = hash21(i + vec2(1.0, 1.0));
-    return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
+    float k1 = b - a;
+    float k2 = c - a;
+    float k4 = a - b - c + d;
+    return vec3(a + k1 * u.x + k2 * u.y + k4 * u.x * u.y, du * vec2(k1 + k4 * u.y, k2 + k4 * u.x));
   }
 
-  float fbm2(vec2 p) {
+  // fbm2 plus its gradient in one pass (replaces 3 fbm2 calls for finite differences).
+  vec3 fbm2d(vec2 p) {
     float v = 0.0;
+    vec2 g = vec2(0.0);
     float a = 0.55;
     mat2 rot = mat2(0.8, 0.6, -0.6, 0.8);
+    mat2 m = mat2(1.0);
     for (int i = 0; i < 3; i++) {
-      v += a * noise2(p);
+      vec3 n = noise2d(p);
+      v += a * n.x;
+      g += a * (transpose(m) * n.yz);
       p = rot * p * 2.08;
+      m = rot * m * 2.08;
       a *= 0.48;
     }
-    return v;
+    return vec3(v, g);
   }
 
   vec3 hsv2rgb(vec3 c) {
@@ -201,9 +263,11 @@ const PUFF_FRAG = /* glsl */ `
     float seed = fract(vMeta.w) * 31.7;
 
     vec2 billowUv = vLocalPos * 1.95 + vec2(seed, -uTime * 0.55 + seed * 0.37);
-    float billow = fbm2(billowUv);
-    float billowDx = fbm2(billowUv + vec2(0.16, 0.0)) - billow;
-    float billowDy = fbm2(billowUv + vec2(0.0, 0.16)) - billow;
+    vec3 billowD = fbm2d(billowUv);
+    float billow = billowD.x;
+    // Analytic gradient scaled to the former 0.16-step finite difference
+    float billowDx = billowD.y * 0.16;
+    float billowDy = billowD.z * 0.16;
 
     float radial = 1.0 - r2;
     float shapeMask = smoothstep(0.0, 0.56, radial * (0.58 + 0.68 * billow));
@@ -262,6 +326,14 @@ const PUFF_FRAG = /* glsl */ `
     float fadeOut = 1.0 - smoothstep(0.54, 1.0, lifeT);
     float alpha = clamp(shapeMask * fadeIn * fadeOut * vColorAlpha.a, 0.0, 0.96);
     if (alpha < 0.01) discard;
+
+    if (uOffscreen > 0.5) {
+      float sceneZ = linearDepth(texture2D(tSceneDepth, gl_FragCoord.xy * uInvTargetSize).r);
+      alpha *= clamp((sceneZ - linearDepth(gl_FragCoord.z)) / uSoftRange, 0.0, 1.0);
+      if (alpha < 0.01) discard;
+      gl_FragColor = vec4(clamp(finalCol, 0.0, 14.0) * alpha, alpha);
+      return;
+    }
 
     gl_FragColor = vec4(clamp(finalCol, 0.0, 14.0), alpha);
   }
@@ -602,6 +674,8 @@ export class GpuParticleSystem {
 
   // Internal monotonic simulation clock (advances strictly by simDt so pause & slow-mo are exact)
   private simTime = 0;
+  /** Sim time until which explosion-sized puffs may still be alive (drives the half-res smoke path). */
+  private largePuffExpiry = 0;
 
   // --- Puff immutable spawn-time ring-buffer attributes ---
   private readonly puffSpawnPosData = new Float32Array(PUFF_CAPACITY * 3);
@@ -736,6 +810,14 @@ export class GpuParticleSystem {
         uFlashPos: { value: this.flashPos },
         uFlashColor: { value: this.flashColor },
         uFlashIntensity: { value: 0 },
+        uNearFade: { value: 1 },
+        uNearRadii: { value: new THREE.Vector2(PUFF_NEAR_INNER_RADII, PUFF_NEAR_OUTER_RADII) },
+        uSizeCap: { value: new THREE.Vector2(PUFF_SIZE_CAP_START, PUFF_SIZE_CAP_END) },
+        uOffscreen: { value: 0 },
+        tSceneDepth: { value: null },
+        uInvTargetSize: { value: new THREE.Vector2(1, 1) },
+        uCameraNearFar: { value: new THREE.Vector2(0.1, 1000) },
+        uSoftRange: { value: 6 },
       },
     });
     this.puffMesh = new THREE.Mesh(this.puffGeo, this.puffMat);
@@ -860,6 +942,14 @@ export class GpuParticleSystem {
     this.debrisMat.uniforms.uFlashIntensity.value = this.flashIntensity;
   }
 
+  /** Tune or disable the puff overdraw guards (debug/profiling A/B). Pass capEnd <= 0 to disable the size cap. */
+  public setPuffOverdrawGuards(nearFade: boolean, nearInner: number, nearOuter: number, capStart: number, capEnd: number): void {
+    const u = this.puffMat.uniforms;
+    u.uNearFade.value = nearFade ? 1 : 0;
+    (u.uNearRadii.value as THREE.Vector2).set(nearInner, nearOuter);
+    (u.uSizeCap.value as THREE.Vector2).set(capStart, capEnd);
+  }
+
   public emitPuff(
     x: number,
     y: number,
@@ -898,6 +988,9 @@ export class GpuParticleSystem {
     const expiry = this.simTime + safeLife;
     if (expiry > this.puffMaxExpiry) {
       this.puffMaxExpiry = expiry;
+    }
+    if (endScale >= LARGE_PUFF_END_SCALE && expiry > this.largePuffExpiry) {
+      this.largePuffExpiry = expiry;
     }
 
     const i3 = idx * 3;
@@ -1077,6 +1170,7 @@ export class GpuParticleSystem {
     this.puffDirtyStart = 0;
     this.puffDirtyCount = 0;
     this.puffMaxExpiry = 0;
+    this.largePuffExpiry = 0;
     this.activePuffs = 0;
     this.puffGeo.instanceCount = 0;
     this.puffMesh.visible = false;
@@ -1105,6 +1199,11 @@ export class GpuParticleSystem {
     this.sparkMat.uniforms.uSimTime.value = 0;
     this.debrisMat.uniforms.uSimTime.value = 0;
     this.debrisMat.uniforms.uFlashIntensity.value = 0;
+  }
+
+  /** True while explosion-sized smoke/fireball puffs may be on screen. */
+  public get hasLargeSmoke(): boolean {
+    return this.puffMesh.visible && this.simTime < this.largePuffExpiry;
   }
 
   public update(dt: number, time: number, tripIntensity: number): void {

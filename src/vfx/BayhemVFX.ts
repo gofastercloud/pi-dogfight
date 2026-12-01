@@ -993,6 +993,34 @@ export class BayhemVFX {
     this.shockImpact = 0;
   }
 
+  /** Live pooled explosions (profiling telemetry; O(MAX_EXPLOSIONS), no allocation). */
+  public get activeExplosionCount(): number {
+    let n = 0;
+    for (let i = 0; i < this.explosionPool.length; i++) {
+      if (this.explosionPool[i].active) n++;
+    }
+    return n;
+  }
+
+  /** Debug-only: hide one VFX layer by moving it off camera layer 0 (profiling A/B; unused in the demo). */
+  public setDebugLayerVisible(layer: string, visible: boolean): boolean {
+    const objs: THREE.Object3D[] = [];
+    switch (layer) {
+      case 'puffs': objs.push(this.particles.puffMesh); break;
+      case 'sparks': objs.push(this.particles.sparkMesh); break;
+      case 'debris': objs.push(this.particles.debrisMesh); break;
+      case 'cores': objs.push(this.explosionCoreMesh); break;
+      case 'flares': objs.push(this.flareMesh); break;
+      case 'fireball': for (const e of this.explosionPool) objs.push(e.fireball); break;
+      case 'shockRings': for (const e of this.explosionPool) objs.push(e.shockRing, e.shockRing2); break;
+      case 'shockDome': for (const e of this.explosionPool) objs.push(e.shockDome); break;
+      case 'trails': this.trails.group.traverse((o) => objs.push(o)); break;
+      default: return false;
+    }
+    for (const o of objs) o.layers.set(visible ? ((o.userData.homeLayer as number | undefined) ?? 0) : 31);
+    return true;
+  }
+
   public spawnExplosion(
     origin: THREE.Vector3,
     scale = 42,
