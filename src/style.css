@@ -499,6 +499,142 @@ input[type='range'] {
   white-space: nowrap;
 }
 
+/* Pilot Override Dock Button */
+.pilot-btn {
+  border-color: rgba(72, 255, 180, 0.42);
+  background: rgba(14, 38, 32, 0.72);
+  color: #b7ffdf;
+  letter-spacing: 0.1em;
+}
+
+.pilot-btn:hover {
+  background: rgba(34, 110, 82, 0.55);
+  border-color: rgba(72, 255, 180, 0.85);
+  color: #eafff5;
+}
+
+.pilot-btn.active {
+  background: rgba(255, 136, 36, 0.34);
+  border-color: #ffab4a;
+  color: #fff6e0;
+}
+
+/* Pilot Override Control-Hint Pill */
+.pilot-hint-pill {
+  position: fixed;
+  top: max(62px, calc(env(safe-area-inset-top) + 56px));
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 24;
+  max-width: 96vw;
+  padding: 5px 12px;
+  border-radius: 5px;
+  background: rgba(6, 12, 18, 0.84);
+  border: 1px solid rgba(72, 255, 180, 0.36);
+  backdrop-filter: blur(10px);
+  display: flex;
+  align-items: center;
+  flex-wrap: nowrap;
+  justify-content: center;
+  gap: 8px 10px;
+  font-family: 'SF Mono', 'Fira Code', ui-monospace, monospace;
+  font-size: 10.5px;
+  line-height: 1.25;
+  color: #d8f2e8;
+  white-space: nowrap;
+  pointer-events: none;
+  transition: opacity 0.22s ease, transform 0.22s ease;
+}
+
+.pilot-hint-pill.hidden {
+  opacity: 0;
+  transform: translate(-50%, -8px);
+}
+
+.pilot-pill-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-weight: 700;
+  letter-spacing: 0.12em;
+  color: #48ffb4;
+  white-space: nowrap;
+}
+
+.pilot-pill-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: #48ffb4;
+  box-shadow: 0 0 8px rgba(72, 255, 180, 0.85);
+}
+
+.pilot-pill-score {
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  color: #ffd080;
+  white-space: nowrap;
+}
+
+.pilot-pill-sep {
+  width: 1px;
+  height: 12px;
+  background: rgba(255, 255, 255, 0.18);
+  flex-shrink: 0;
+}
+
+.pilot-pill-keys {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: nowrap;
+  justify-content: center;
+  gap: 6px 9px;
+  color: rgba(226, 240, 248, 0.86);
+}
+
+.pilot-pill-keys kbd {
+  display: inline-block;
+  padding: 1px 4px;
+  border-radius: 3px;
+  border: 1px solid rgba(255, 255, 255, 0.22);
+  background: rgba(255, 255, 255, 0.08);
+  font-family: inherit;
+  font-size: 9.5px;
+  font-weight: 700;
+  color: #ffffff;
+}
+
+/* Restrained Kill-Feed Toast */
+.kill-feed {
+  position: fixed;
+  top: max(102px, calc(env(safe-area-inset-top) + 96px));
+  right: 16px;
+  z-index: 24;
+  max-width: min(360px, 88vw);
+  padding: 7px 12px;
+  border-radius: 4px;
+  background: rgba(8, 13, 20, 0.86);
+  border: 1px solid rgba(255, 171, 74, 0.42);
+  border-left: 3px solid #ffab4a;
+  backdrop-filter: blur(8px);
+  pointer-events: none;
+  transition: opacity 0.22s ease, transform 0.22s ease;
+}
+
+.kill-feed.hidden {
+  opacity: 0;
+  transform: translateX(12px);
+}
+
+.kill-feed-text {
+  font-family: 'SF Mono', 'Fira Code', ui-monospace, monospace;
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.12em;
+  color: #fff3da;
+  white-space: nowrap;
+}
+
 /* Responsive tablet & compact desktop layouts */
 @media (max-width: 1024px) {
   .launch-card,
@@ -564,11 +700,34 @@ input[type='range'] {
   }
 
   .dock-row {
-    gap: 6px;
+    gap: 5px;
+    flex-wrap: wrap;
+  }
+
+  .scrubber-wrap {
+    flex: 1 1 120px;
+    min-width: 0;
+    gap: 5px;
+    overflow: hidden;
+  }
+
+  #scrubber {
+    min-width: 0;
+    width: 100%;
+  }
+
+  .time-code {
+    min-width: 28px;
+    font-size: 10px;
+  }
+
+  .dock-btn {
+    padding: 4px 7px;
+    font-size: 10px;
   }
 
   .dock-row-secondary {
-    gap: 6px 10px;
+    gap: 6px 8px;
   }
 
   .cam-group {
@@ -592,6 +751,44 @@ input[type='range'] {
   .radio-feed {
     bottom: 18vh;
     padding: 8px 14px 10px;
+  }
+
+  .pilot-hint-pill {
+    top: max(58px, calc(env(safe-area-inset-top) + 54px));
+    left: 10px;
+    transform: none;
+    max-width: calc(100vw - 118px);
+    padding: 5px 8px;
+    gap: 4px 6px;
+    font-size: 9.5px;
+    flex-wrap: wrap;
+    justify-content: flex-start;
+    white-space: normal;
+  }
+
+  .pilot-hint-pill.hidden {
+    transform: translateY(-8px);
+  }
+
+  .pilot-pill-keys {
+    flex-wrap: wrap;
+    justify-content: flex-start;
+    gap: 4px 6px;
+  }
+
+  .pilot-pill-desktop {
+    display: none;
+  }
+
+  .kill-feed {
+    top: max(124px, calc(env(safe-area-inset-top) + 118px));
+    right: 10px;
+    padding: 6px 10px;
+  }
+
+  .kill-feed-text {
+    font-size: 10px;
+    white-space: normal;
   }
 }
 

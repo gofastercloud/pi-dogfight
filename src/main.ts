@@ -12,6 +12,8 @@ import {
 import { PostPipeline } from './post/PostPipeline';
 import { AudioEngine } from './audio/AudioEngine';
 import { FighterHUD } from './ui/FighterHUD';
+import { FighterJet } from './aircraft/FighterJet';
+import { PilotController, PilotHudState, PilotKillEvent } from './flight/PilotController';
 import {
   PerfProfiler,
   SegmentSummary,
@@ -22,6 +24,29 @@ import {
   SEC_HUD,
   SEC_OTHER,
 } from './debug/PerfProfiler';
+
+interface HudV2Telemetry {
+  heroVelocity: THREE.Vector3;
+  heroAoA: number;
+  incomingThreat: number;
+  incomingMissilePos: THREE.Vector3 | null;
+  hitConfirmFlash: number;
+  pilotHud: PilotHudState | null;
+}
+
+type HudRenderWithV2 = (
+  time: number,
+  hero: FighterJet,
+  bandits: FighterJet[],
+  lockedTarget: FighterJet | null,
+  isMissileLocked: boolean,
+  camera: THREE.PerspectiveCamera,
+  cameraTag: string,
+  tripIntensity: number,
+  timeScale: number,
+  beatPulse: number,
+  telemetry?: HudV2Telemetry,
+) => void;
 
 export interface DogfightCanvasStats {
   meanLuminance: number;
@@ -40,6 +65,7 @@ export interface DogfightDebugState {
   readonly hudEnabled: boolean;
   readonly tripIntensity: number;
   readonly isPlaying: boolean;
+  readonly pilotMode: boolean;
   readonly fps: number;
   readonly audioBass: number;
   readonly audioMid: number;
@@ -67,6 +93,7 @@ export interface DogfightDebugApi extends DogfightDebugState {
   getPerfStats(): DogfightPerfStats;
   seek(t: number): void;
   setCamera(mode: CameraMode): void;
+  setPilotMode(on: boolean): void;
   sampleCanvasStats(): DogfightCanvasStats;
   setDrsMode(mode: DrsMode): void;
   /** Long-window profiler capture (see src/debug/PerfProfiler.ts). */
@@ -149,7 +176,12 @@ async function bootstrap(): Promise<void> {
   const btnRestart = document.getElementById('btn-restart') as HTMLButtonElement;
   const btnMute = document.getElementById('btn-mute') as HTMLButtonElement;
   const btnHud = document.getElementById('btn-hud') as HTMLButtonElement;
+  const btnPilot = document.getElementById('btn-pilot') as HTMLButtonElement | null;
   const btnDrs = document.getElementById('btn-drs') as HTMLButtonElement;
+  const pilotHintPill = document.getElementById('pilot-hint-pill');
+  const pilotScoreReadout = document.getElementById('pilot-score-readout');
+  const killFeed = document.getElementById('kill-feed');
+  const killFeedText = document.getElementById('kill-feed-text');
   const scrubber = document.getElementById('scrubber') as HTMLInputElement;
   const timeCurrentEl = document.getElementById('time-current')!;
   const timeTotalEl = document.getElementById('time-total')!;
@@ -165,16 +197,17 @@ async function bootstrap(): Promise<void> {
   // ------------------------------------------------------------------
   const initialWidth = Math.max(1, window.innerWidth);
   const initialHeight = Math.max(1, window.innerHeight);
-  // DRS starts AUTO at its floor and climbs only while there is headroom. Starting at native
-  // meant five or six resolution step-downs (each a 40 ms+ dropped frame) in the first seconds.
-  const initialDpr = getMinAutoDpr(getNativeDpr());
+  // Pre-allocate renderer & post-processing targets once at native DPR (capped at DRS_MAX_DPR),
+  // then scale active render viewports via PostPipeline.setRenderScale(...) with zero FBO reallocs.
+  const initialNativeDpr = getNativeDpr();
+  const initialDpr = getMinAutoDpr(initialNativeDpr);
 
   const renderer = new THREE.WebGLRenderer({
     canvas,
     antialias: false, // MSAA handled inside HalfFloat EffectComposer render target
     powerPreference: 'high-performance',
   });
-  renderer.setPixelRatio(initialDpr);
+  renderer.setPixelRatio(initialNativeDpr);
   renderer.setSize(initialWidth, initialHeight);
   renderer.toneMapping = THREE.NoToneMapping; // ACES applied in our custom final shader pass
   renderer.outputColorSpace = THREE.SRGBColorSpace;
@@ -200,6 +233,7 @@ async function bootstrap(): Promise<void> {
   const vfx = new BayhemVFX(scene);
   const post = new PostPipeline(renderer, scene, camera);
   post.setSize(initialWidth, initialHeight);
+  post.setRenderScale(THREE.MathUtils.clamp(initialDpr / initialNativeDpr, 0.5, 1.0));
   post.attachSmoke(vfx.particles.puffMesh);
   const audio = new AudioEngine();
   const hud = new FighterHUD(hudCanvas);
@@ -219,6 +253,7 @@ async function bootstrap(): Promise<void> {
 
   let actHideTimer: number | null = null;
   let radioHideTimer: number | null = null;
+  let killFeedHideTimer: number | null = null;
 
   const showActBanner = (act: ActInfo) => {
     actEyebrow.textContent = act.eyebrow;
@@ -237,11 +272,37 @@ async function bootstrap(): Promise<void> {
     radioHideTimer = window.setTimeout(() => radioFeed.classList.add('hidden'), cue.duration * 1000);
   };
 
-  const choreography = new DogfightChoreography(scene, vfx, env, {
-    onActChange: showActBanner,
-    onRadio: showRadioCue,
+  const showKillFeed = (event: PilotKillEvent) => {
+    if (pilotScoreReadout) {
+      pilotScoreReadout.textContent = `${event.kills} ${event.kills === 1 ? 'KILL' : 'KILLS'} · ${event.score} PTS`;
+    }
+    if (killFeed && killFeedText) {
+      killFeedText.textContent = `SPLASH ${event.callsign} · ${event.weapon} · +${event.callsign === 'CRIMSON-1' ? 1000 : 500}`;
+      killFeed.classList.remove('hidden');
+      if (killFeedHideTimer) window.clearTimeout(killFeedHideTimer);
+      killFeedHideTimer = window.setTimeout(() => killFeed.classList.add('hidden'), 3200);
+    }
+  };
+
+  const choreography = new DogfightChoreography(
+    scene,
+    vfx,
+    env,
+    {
+      onActChange: showActBanner,
+      onRadio: showRadioCue,
+      onSfx: (key, vol, pan) => audio.playSfx(key, vol, pan),
+      onLockState: (locked) => audio.setMissileLock(locked),
+    },
+    audio,
+  );
+
+  const pilot = new PilotController(canvas, {
+    onKill: showKillFeed,
     onSfx: (key, vol, pan) => audio.playSfx(key, vol, pan),
+    onHullImpact: (pan, vol) => audio.triggerHullImpact(pan, vol),
     onLockState: (locked) => audio.setMissileLock(locked),
+    onShockwave: (strength) => post.triggerShockwave(strength),
   });
 
   // ------------------------------------------------------------------
@@ -250,6 +311,8 @@ async function bootstrap(): Promise<void> {
   let hasLaunched = false;
   let isPlaying = false;
   let isScrubbing = false;
+  let pilotMode = false;
+  let savedDirectorTime = 0;
   let camMode: CameraMode = 'auto';
   let userTripOverride: number | null = null;
   let lastTripIntensity = 0;
@@ -271,17 +334,16 @@ async function bootstrap(): Promise<void> {
   let frameRingCount = 0;
 
   // Hysteresis-guarded Dynamic Resolution Scaler (AUTO: [1.15, native], NATIVE: locked)
+  // Targets are allocated once at allocatedDpr; DRS steps call post.setRenderScale(...) with zero FBO reallocs.
   let drsMode: DrsMode = 'auto';
   let appliedWidth = initialWidth;
   let appliedHeight = initialHeight;
+  let allocatedDpr = initialNativeDpr;
   let appliedDpr = initialDpr;
   let drsAccumMs = 0;
   let drsSampleCount = 0;
   let drsCooldownUntilSec = 0;
   let drsGoodWindows = 0;
-  // Highest DPR AUTO may climb back to. Each step-down lowers it to the level it fell to, so DRS
-  // stops stepping up in quiet stretches only to step down again at the next explosion: every
-  // step reallocates the post targets and drops a frame. Reset on viewport or DRS mode change.
   let drsCeilingDpr = Number.POSITIVE_INFINITY;
   let lastPerfText = '';
 
@@ -303,39 +365,37 @@ async function bootstrap(): Promise<void> {
   const applyViewportResolution = (w: number, h: number, targetDpr: number) => {
     const safeW = Math.max(1, Math.round(w));
     const safeH = Math.max(1, Math.round(h));
-    const safeDpr = Math.round(targetDpr * 100) / 100;
+    const nativeDpr = getNativeDpr();
+    const safeDpr = THREE.MathUtils.clamp(Math.round(targetDpr * 100) / 100, 0.5, nativeDpr);
 
     const sizeChanged = safeW !== appliedWidth || safeH !== appliedHeight;
+    const backingDprChanged = Math.abs(nativeDpr - allocatedDpr) >= 0.005;
     const dprChanged = Math.abs(safeDpr - appliedDpr) >= 0.005;
-    if (!sizeChanged && !dprChanged) return;
+    if (!sizeChanged && !backingDprChanged && !dprChanged) return;
 
     appliedWidth = safeW;
     appliedHeight = safeH;
     appliedDpr = safeDpr;
 
-    if (sizeChanged) {
+    if (sizeChanged || backingDprChanged) {
+      allocatedDpr = nativeDpr;
       camera.aspect = safeW / safeH;
       camera.updateProjectionMatrix();
-    }
-    if (dprChanged) {
-      renderer.setPixelRatio(safeDpr);
-      // Sync EffectComposer's internal pixel ratio before a single post.setSize() call
-      // so simultaneous viewport + DPR changes never trigger double FBO reallocations.
+      renderer.setPixelRatio(nativeDpr);
       const composerInternal = post.composer as unknown as { _pixelRatio?: number };
       if (typeof composerInternal._pixelRatio === 'number') {
-        composerInternal._pixelRatio = safeDpr;
+        composerInternal._pixelRatio = nativeDpr;
       } else {
-        post.composer.setPixelRatio(safeDpr);
+        post.composer.setPixelRatio(nativeDpr);
       }
-    }
-    if (sizeChanged) {
       renderer.setSize(safeW, safeH);
-    }
-    // Single pass resize (RenderTarget.setSize is a no-op when dimensions already match)
-    post.setSize(safeW, safeH);
-    if (sizeChanged) {
+      post.setSize(safeW, safeH);
       hud.resize();
     }
+
+    // Zero-hitch DRS scaling: adjust active render viewport & UV bounds without reallocating FBOs
+    const renderScale = THREE.MathUtils.clamp(safeDpr / allocatedDpr, 0.5, 1.0);
+    post.setRenderScale(renderScale);
     updatePerfReadout(true);
   };
 
@@ -478,24 +538,43 @@ async function bootstrap(): Promise<void> {
     }
   };
 
+  const hudTelemetry: HudV2Telemetry = {
+    heroVelocity: choreography.heroVelocity,
+    heroAoA: 0,
+    incomingThreat: 0,
+    incomingMissilePos: null,
+    hitConfirmFlash: 0,
+    pilotHud: null,
+  };
+
   const renderHudNow = (realTime: number, tripIntensity: number) => {
-    hud.render(
+    hudTelemetry.heroVelocity = pilotMode ? pilot.heroVelocity : choreography.heroVelocity;
+    hudTelemetry.heroAoA = pilotMode ? pilot.heroAoA : choreography.heroAoA;
+    hudTelemetry.incomingThreat = pilotMode ? pilot.incomingThreat : choreography.incomingThreat;
+    hudTelemetry.incomingMissilePos = pilotMode ? pilot.incomingMissilePos : choreography.incomingMissilePos;
+    hudTelemetry.hitConfirmFlash = pilotMode ? pilot.hitConfirmFlash : choreography.hitConfirmFlash;
+    hudTelemetry.pilotHud = pilotMode ? pilot.hudState : null;
+
+    (hud.render as unknown as HudRenderWithV2).call(
+      hud,
       realTime,
       choreography.hero,
       choreography.bandits,
-      choreography.lockedTarget,
-      choreography.isMissileLocked,
+      pilotMode ? pilot.lockedTarget : choreography.lockedTarget,
+      pilotMode ? pilot.isMissileLocked : choreography.isMissileLocked,
       camera,
-      choreography.activeCameraTag,
+      pilotMode ? pilot.activeCameraTag : choreography.activeCameraTag,
       tripIntensity,
-      choreography.timeScale,
+      pilotMode ? 1.0 : choreography.timeScale,
       isPlaying ? audio.beatPulse : 0,
+      hudTelemetry,
     );
   };
 
   const setCameraMode = (mode: CameraMode) => {
     camMode = mode;
     orbitControls.enabled = mode === 'orbit';
+    choreography.hero.setCockpitView(mode === 'cockpit');
     const nowSec = performance.now() / 1000;
     if (mode === 'orbit') {
       camera.up.set(0, 1, 0);
@@ -507,7 +586,14 @@ async function bootstrap(): Promise<void> {
       camera.fov = 60;
       camera.updateProjectionMatrix();
       orbitControls.update();
-      choreography.updateCamera(0.016, nowSec, camera, 'orbit', true);
+      if (pilotMode) {
+        pilot.activeCameraTag = 'PILOT ORBIT';
+      } else {
+        choreography.updateCamera(0.016, nowSec, camera, 'orbit', true);
+      }
+    } else if (pilotMode) {
+      const activeTrip = userTripOverride !== null ? userTripOverride : lastTripIntensity;
+      pilot.update(0.016, nowSec, choreography.hero, choreography.bandits, vfx, env, camera, mode, activeTrip, false);
     } else {
       choreography.updateCamera(0.016, nowSec, camera, mode, true);
     }
@@ -515,6 +601,78 @@ async function bootstrap(): Promise<void> {
     if (hasLaunched) {
       const activeTrip = userTripOverride !== null ? userTripOverride : lastTripIntensity;
       renderHudNow(nowSec, activeTrip);
+    }
+  };
+
+  const syncPilotUi = () => {
+    if (btnPilot) {
+      btnPilot.classList.toggle('active', pilotMode);
+      btnPilot.setAttribute('aria-pressed', String(pilotMode));
+      btnPilot.textContent = pilotMode ? 'PILOT ON [F]' : 'FLY [F]';
+    }
+    if (pilotHintPill) {
+      pilotHintPill.classList.toggle('hidden', !pilotMode);
+    }
+    if (pilotMode && pilotScoreReadout) {
+      const k = pilot.hudState.kills;
+      pilotScoreReadout.textContent = `${k} ${k === 1 ? 'KILL' : 'KILLS'} · ${pilot.hudState.score} PTS`;
+    }
+    if (!pilotMode && killFeed) {
+      killFeed.classList.add('hidden');
+      if (killFeedHideTimer) {
+        window.clearTimeout(killFeedHideTimer);
+        killFeedHideTimer = null;
+      }
+    }
+  };
+
+  const setPilotMode = (on: boolean) => {
+    const next = Boolean(on);
+    if (next === pilotMode) return;
+
+    if (next) {
+      if (!hasLaunched) {
+        hasLaunched = true;
+        finaleShown = false;
+        isScrubbing = false;
+        launchOverlay.classList.add('hidden');
+        finaleOverlay.classList.add('hidden');
+        controlDock.classList.remove('hidden');
+        choreography.reset(4.2);
+        syncTimelineDom(choreography.currentTime, true);
+        isPlaying = true;
+        syncPlayButton();
+        void audio
+          .unlockAndInit()
+          .then(() => {
+            if (isPlaying) audio.startPlayback(choreography.currentTime);
+          })
+          .catch(() => {
+            // Audio unlock/decode failure must never block visual playback
+          });
+      }
+      savedDirectorTime = THREE.MathUtils.clamp(choreography.currentTime, 0, TOTAL_DURATION);
+      pilotMode = true;
+      finaleShown = false;
+      finaleOverlay.classList.add('hidden');
+      actBanner.classList.add('hidden');
+      radioFeed.classList.add('hidden');
+      document.body.classList.add('no-letterbox');
+      pilot.enter(choreography.hero, choreography.bandits);
+      choreography.hero.setCockpitView(camMode === 'cockpit');
+      syncPilotUi();
+      resetDrsWindow(0.4);
+      applySceneFrame(0.016, performance.now() / 1000, false, true);
+    } else {
+      pilotMode = false;
+      pilot.exit();
+      syncPilotUi();
+      document.body.classList.remove('no-letterbox');
+      choreography.reset(savedDirectorTime);
+      syncTimelineDom(choreography.currentTime, true);
+      choreography.hero.setCockpitView(camMode === 'cockpit');
+      resetDrsWindow(0.4);
+      applySceneFrame(0.016, choreography.currentTime, false, true);
     }
   };
 
@@ -568,6 +726,11 @@ async function bootstrap(): Promise<void> {
   updatePerfReadout(true);
 
   const startDemoFrom = async (startTime = 0) => {
+    if (pilotMode) {
+      pilotMode = false;
+      pilot.exit();
+      syncPilotUi();
+    }
     hasLaunched = true;
     finaleShown = false;
     isScrubbing = false;
@@ -665,9 +828,13 @@ async function bootstrap(): Promise<void> {
     document.body.classList.add('no-letterbox');
   });
   btnPlay.addEventListener('click', () => void togglePlayPause());
-  btnRestart.addEventListener('click', () => void startDemoFrom(0));
+  btnRestart.addEventListener('click', () => {
+    if (pilotMode) setPilotMode(false);
+    void startDemoFrom(0);
+  });
   btnMute.addEventListener('click', toggleMute);
   btnHud.addEventListener('click', toggleHud);
+  btnPilot?.addEventListener('click', () => setPilotMode(!pilotMode));
   btnDrs.addEventListener('click', toggleDrsMode);
 
   camButtons.forEach((btn) => {
@@ -678,6 +845,12 @@ async function bootstrap(): Promise<void> {
   });
 
   const commitScrub = (targetT: number, resumeAudio: boolean) => {
+    if (pilotMode) {
+      pilotMode = false;
+      pilot.exit();
+      syncPilotUi();
+      document.body.classList.remove('no-letterbox');
+    }
     const clampedT = THREE.MathUtils.clamp(Number.isFinite(targetT) ? targetT : 0, 0, TOTAL_DURATION);
     if (clampedT < TOTAL_DURATION - 0.1) {
       finaleShown = false;
@@ -750,7 +923,12 @@ async function bootstrap(): Promise<void> {
   window.addEventListener('keydown', (e) => {
     if (e.target instanceof HTMLInputElement) return;
     const keyLower = e.key.toLowerCase();
+    if (keyLower === 'f' && !e.repeat) {
+      setPilotMode(!pilotMode);
+      return;
+    }
     if (e.code === 'Space') {
+      if (pilotMode) return; // Space fires 20mm Vulcan cannon in Pilot Override
       e.preventDefault();
       void togglePlayPause();
     } else if (e.key === '1') setCameraMode('auto');
@@ -763,8 +941,10 @@ async function bootstrap(): Promise<void> {
     else if (keyLower === 'q') toggleDrsMode();
     else if (keyLower === 'p') profiler.toggleOverlay();
     else if (keyLower === 'k') profiler.toggleRecording(camMode);
-    else if (keyLower === 'r') void startDemoFrom(0);
-    else if (keyLower === 'l') {
+    else if (keyLower === 'r') {
+      if (pilotMode) setPilotMode(false);
+      void startDemoFrom(0);
+    } else if (keyLower === 'l') {
       if (userTripOverride === null || userTripOverride < 1.2) {
         userTripOverride = 1.45;
         lastTripIntensity = 1.45;
@@ -811,19 +991,53 @@ async function bootstrap(): Promise<void> {
   // 4. DETERMINISTIC DEBUG & VERIFICATION HOOK
   // ------------------------------------------------------------------
   const applySceneFrame = (dt: number, realTime: number, advanceSim: boolean, forceCamSnap = false) => {
-    const { tripIntensity } = choreography.update(
-      dt,
-      realTime,
-      camera,
-      camMode,
-      userTripOverride,
-      advanceSim,
-    );
-    lastTripIntensity = tripIntensity;
+    let tripIntensity = userTripOverride !== null ? userTripOverride : 0.14;
+    let speedIntensity = choreography.speedIntensity;
+    let cameraShake = choreography.cameraShake;
+    let simDt = 0;
 
-    if (forceCamSnap && camMode !== 'orbit') {
-      choreography.updateCamera(dt, realTime, camera, camMode, true);
+    if (pilotMode) {
+      pilot.update(
+        dt,
+        realTime,
+        choreography.hero,
+        choreography.bandits,
+        vfx,
+        env,
+        camera,
+        camMode,
+        tripIntensity,
+        advanceSim,
+      );
+      lastTripIntensity = tripIntensity;
+      speedIntensity = pilot.speedIntensity;
+      cameraShake = pilot.cameraShake;
+      simDt = advanceSim ? dt : 0;
+      audio.setRwrWarning(advanceSim ? pilot.incomingThreat : 0);
+      audio.setCockpitWind(advanceSim ? choreography.hero.speed : 0, advanceSim ? choreography.hero.gForce : 1);
+    } else {
+      const updateRes = choreography.update(
+        dt,
+        realTime,
+        camera,
+        camMode,
+        userTripOverride,
+        advanceSim,
+      );
+      tripIntensity = updateRes.tripIntensity;
+      lastTripIntensity = tripIntensity;
+      speedIntensity = choreography.speedIntensity;
+      cameraShake = choreography.cameraShake;
+      simDt = advanceSim ? dt * choreography.timeScale : 0;
+
+      if (forceCamSnap && camMode !== 'orbit') {
+        choreography.updateCamera(dt, realTime, camera, camMode, true);
+      }
     }
+
+    choreography.hero.setCockpitView(
+      camMode === 'cockpit' || (!pilotMode && camMode === 'auto' && choreography.activeCameraTag === 'COCKPIT GUNSIGHT'),
+    );
 
     if (camMode === 'orbit') {
       if (forceCamSnap) {
@@ -843,7 +1057,6 @@ async function bootstrap(): Promise<void> {
       orbitControls.update();
     }
 
-    const simDt = advanceSim ? dt * choreography.timeScale : 0;
     profiler.lap(SEC_CHOREO);
 
     // Pass Viper-1 world position & pre-allocated forward vector for sea-spray wake
@@ -861,11 +1074,12 @@ async function bootstrap(): Promise<void> {
       1.5,
     );
 
+    const stormIntensity = pilotMode ? 0.14 : choreography.stormIntensity;
     env.update(
       realTime,
       dt,
       camera.position,
-      choreography.stormIntensity,
+      stormIntensity,
       reactiveTrip,
       vfx.explosionFlash,
       heroPos,
@@ -885,7 +1099,7 @@ async function bootstrap(): Promise<void> {
     }
 
     profiler.lap(SEC_ENV);
-    vfx.update(simDt, realTime, camera, reactiveTrip, choreography.speedIntensity);
+    vfx.update(simDt, realTime, camera, reactiveTrip, speedIntensity);
     profiler.lap(SEC_VFX);
 
     // Fog smoothly tracks storm & chromatic overdrive
@@ -893,15 +1107,15 @@ async function bootstrap(): Promise<void> {
     fog.color.setHSL(
       reactiveTrip > 0.25 ? (0.82 + Math.sin(realTime * 0.2) * 0.1) % 1 : 0.07,
       0.38 + reactiveTrip * 0.45,
-      THREE.MathUtils.lerp(0.24, 0.12, choreography.stormIntensity),
+      THREE.MathUtils.lerp(0.24, 0.12, stormIntensity),
     );
-    fog.density = 0.00014 + choreography.stormIntensity * 0.00012;
+    fog.density = 0.00014 + stormIntensity * 0.00012;
 
     post.update(
       realTime,
       reactiveTrip,
-      vfx.shockImpact + choreography.cameraShake * 0.35,
-      choreography.speedIntensity,
+      vfx.shockImpact + cameraShake * 0.35,
+      speedIntensity,
     );
     if (audioBass > 0.001 || audioBeat > 0.001 || audioMid > 0.001) {
       post.bloomPass.strength += audioBass * 0.10 + audioBeat * 0.16;
@@ -982,12 +1196,13 @@ async function bootstrap(): Promise<void> {
   const readState = (): DogfightDebugState => ({
     currentTime: choreography.currentTime,
     camMode,
-    cameraTag: choreography.activeCameraTag,
+    cameraTag: pilotMode ? pilot.activeCameraTag : choreography.activeCameraTag,
     cameraPosition: [camera.position.x, camera.position.y, camera.position.z],
     cameraUp: [camera.up.x, camera.up.y, camera.up.z],
     hudEnabled: hud.enabled,
     tripIntensity: userTripOverride !== null ? userTripOverride : lastTripIntensity,
     isPlaying,
+    pilotMode,
     fps: currentFps,
     audioBass: audio.bassEnergy,
     audioMid: audio.midEnergy,
@@ -1032,7 +1247,7 @@ async function bootstrap(): Promise<void> {
       programs: info.programs ? info.programs.length : 0,
       geometries: info.memory.geometries,
       textures: info.memory.textures,
-      pixelRatio: renderer.getPixelRatio(),
+      pixelRatio: appliedDpr,
       drsMode,
       frameMsP50,
       frameMsP95,
@@ -1049,7 +1264,7 @@ async function bootstrap(): Promise<void> {
       return camMode;
     },
     get cameraTag() {
-      return choreography.activeCameraTag;
+      return pilotMode ? pilot.activeCameraTag : choreography.activeCameraTag;
     },
     get cameraPosition(): readonly [number, number, number] {
       return [camera.position.x, camera.position.y, camera.position.z];
@@ -1066,6 +1281,9 @@ async function bootstrap(): Promise<void> {
     get isPlaying() {
       return isPlaying;
     },
+    get pilotMode() {
+      return pilotMode;
+    },
     get fps() {
       return currentFps;
     },
@@ -1081,6 +1299,7 @@ async function bootstrap(): Promise<void> {
     getState: readState,
     getPerfStats,
     seek(t: number) {
+      if (pilotMode) setPilotMode(false);
       const targetT = THREE.MathUtils.clamp(Number(t) || 0, 0, TOTAL_DURATION);
       choreography.reset(targetT);
       resetDrsWindow(0.4);
@@ -1089,6 +1308,9 @@ async function bootstrap(): Promise<void> {
     },
     setCamera(mode: CameraMode) {
       setCameraMode(mode);
+    },
+    setPilotMode(on: boolean) {
+      setPilotMode(Boolean(on));
     },
     sampleCanvasStats,
     setDrsMode(mode: DrsMode) {
@@ -1255,15 +1477,15 @@ async function bootstrap(): Promise<void> {
     applySceneFrame(rawDt, realTime, isPlaying && !isScrubbing, false);
 
     // Update Web Audio continuous engine bed
-    audio.updateContinuous(choreography.hero.throttle, choreography.timeScale, isPlaying);
+    audio.updateContinuous(choreography.hero.throttle, pilotMode ? 1.0 : choreography.timeScale, isPlaying);
 
     // Throttled scrubber & timeline clock DOM sync (avoids per-frame DOM thrashing at 120 fps)
-    if (!isScrubbing) {
+    if (!isScrubbing && !pilotMode) {
       syncTimelineDom(choreography.currentTime);
     }
 
-    // Show finale card at end of 88-second sequence
-    if (isPlaying && choreography.currentTime >= TOTAL_DURATION && !finaleShown) {
+    // Show finale card at end of 88-second sequence (Director Showcase only)
+    if (!pilotMode && isPlaying && choreography.currentTime >= TOTAL_DURATION && !finaleShown) {
       finaleShown = true;
       isPlaying = false;
       syncPlayButton();
