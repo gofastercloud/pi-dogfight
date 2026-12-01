@@ -457,6 +457,148 @@ const MIST_FRAG = /* glsl */ `
   }
 `;
 
+const SURF_VERT = /* glsl */ `
+  #ifdef USE_INSTANCING
+    attribute float aStackSeed;
+  #endif
+
+  uniform float uTime;
+  uniform float uStorm;
+
+  varying vec2 vUv;
+  varying float vSeed;
+  varying float vSurge;
+  varying vec3 vWorldPos;
+
+  void main() {
+    vUv = uv;
+    float seed = 0.0;
+    mat4 worldMat = modelMatrix;
+    #ifdef USE_INSTANCING
+      seed = aStackSeed;
+      worldMat = modelMatrix * instanceMatrix;
+    #endif
+    vSeed = seed;
+
+    vec4 wp = worldMat * vec4(position, 1.0);
+
+    // Match broad primary ocean swell motion + rhythmic rock-base wave surge
+    float stormBoost = 1.0 + uStorm * 0.34;
+    float swell1 = sin(0.01013 * (0.841 * wp.x + 0.541 * wp.z) - uTime * 0.456 + 0.31) * 3.1 * stormBoost;
+    float swell2 = sin(0.01503 * (-0.418 * wp.x + 0.908 * wp.z) - uTime * 0.584 + 1.74) * 2.1 * stormBoost;
+    float surgeWave = 0.5 + 0.5 * sin(uTime * 1.48 + seed * 4.3 + uv.x * 12.56637);
+    float innerMask = pow(max(1.0 - uv.y, 1e-4), 1.8);
+    float rockSurge = innerMask * (2.4 + 2.2 * uStorm) * (0.45 + 0.55 * surgeWave);
+
+    wp.y += 1.45 + (swell1 + swell2) * (0.55 + 0.45 * uv.y) + rockSurge;
+    vWorldPos = wp.xyz;
+    vSurge = surgeWave;
+
+    gl_Position = projectionMatrix * viewMatrix * wp;
+  }
+`;
+
+const SURF_FRAG = /* glsl */ `
+  uniform float uTime;
+  uniform vec3 uSunDir;
+  uniform float uStorm;
+  uniform float uTrip;
+  uniform float uLightning;
+  uniform float uExplosionFlash;
+
+  varying vec2 vUv;
+  varying float vSeed;
+  varying float vSurge;
+  varying vec3 vWorldPos;
+
+  vec3 safeNormalize(vec3 v) {
+    float len = length(v);
+    return len > 1e-5 ? v / len : vec3(0.0, 1.0, 0.0);
+  }
+
+  float hash21(vec2 p) {
+    vec3 p3 = fract(vec3(p.xyx) * 0.1031);
+    p3 += dot(p3, p3.yzx + 33.33);
+    return fract((p3.x + p3.y) * p3.z);
+  }
+
+  float noise2(vec2 p) {
+    vec2 i = floor(p);
+    vec2 f = fract(p);
+    f = f * f * (3.0 - 2.0 * f);
+    return mix(
+      mix(hash21(i), hash21(i + vec2(1.0, 0.0)), f.x),
+      mix(hash21(i + vec2(0.0, 1.0)), hash21(i + vec2(1.0, 1.0)), f.x),
+      f.y
+    );
+  }
+
+  void main() {
+    float dist = length(cameraPosition - vWorldPos);
+    float farFade = 1.0 - smoothstep(1800.0, 5200.0, dist);
+    if (farFade < 0.004) discard;
+
+    float angle = vUv.x * 6.2831853;
+    // Organic shoreline contour modulation around hexagonal basalt perimeter
+    float shoreWarp =
+      sin(angle * 6.0 + vSeed * 3.7) * 0.085 +
+      sin(angle * 11.0 - vSeed * 2.3 + uTime * 0.35) * 0.042;
+    float rEff = clamp(vUv.y + shoreWarp, 0.0, 1.0);
+
+    // Distance-LOD lacy white-water surf foam pattern
+    float detailLod = 1.0 - smoothstep(750.0, 2200.0, dist);
+    vec2 foamUv = vWorldPos.xz * 0.055 + vec2(uTime * 0.24, -uTime * 0.19);
+    float n1 = noise2(foamUv);
+    float lace = n1;
+    if (detailLod > 0.002) {
+      float n2 = noise2(foamUv * 2.45 - vec2(uTime * 0.38, uTime * 0.27));
+      lace = mix(n1, n1 * 0.56 + n2 * 0.44, detailLod);
+    }
+
+    // Two out-of-phase radially pulsing breaker rings + churning rocky-shore boil
+    float pulse1 = fract(rEff * 2.15 - uTime * (0.34 + 0.10 * uStorm) + vSeed * 0.73);
+    float pulse2 = fract(rEff * 2.85 - uTime * (0.26 + 0.08 * uStorm) + vSeed * 1.41 + 0.5);
+    float ring1 = exp(-pow(max(abs(pulse1 - 0.32), 1e-4), 2.0) * 44.0);
+    float ring2 = exp(-pow(max(abs(pulse2 - 0.58), 1e-4), 2.0) * 36.0) * 0.72;
+    float rockBoil = exp(-(rEff * rEff) * 10.5) * (0.78 + 0.38 * vSurge);
+
+    float outerFade = 1.0 - smoothstep(0.32, 0.98, rEff);
+    float innerEdge = smoothstep(0.0, 0.04, vUv.y);
+    float surfField = (rockBoil + (ring1 + ring2) * outerFade * (0.65 + 0.35 * uStorm)) * innerEdge;
+    float foamAlpha = smoothstep(0.20, 0.78, surfField * (0.58 + 0.78 * lace)) * outerFade * farFade;
+    foamAlpha *= (0.78 + 0.22 * uStorm);
+    if (foamAlpha < 0.006) discard;
+
+    // Sunlit white-water foam shading with storm, psychedelic, lightning & explosion response
+    vec3 L = safeNormalize(uSunDir);
+    float sunWrap = clamp(L.y * 0.75 + 0.35, 0.0, 1.0);
+    vec3 surfCalm = vec3(0.94, 0.90, 0.86) + vec3(0.24, 0.14, 0.06) * sunWrap;
+    vec3 surfStorm = vec3(0.56, 0.64, 0.76);
+    vec3 col = mix(surfCalm, surfStorm, uStorm);
+
+    // Subtle turquoise aerated water edge transition at outer fringe
+    vec3 aquaEdge = mix(vec3(0.14, 0.58, 0.56), vec3(0.18, 0.68, 0.86), clamp(uTrip * 0.6, 0.0, 0.7));
+    float coreFoam = smoothstep(0.35, 0.85, surfField + lace * 0.25);
+    col = mix(aquaEdge, col, coreFoam);
+
+    if (uTrip > 0.04) {
+      col = mix(col, vec3(0.76, 0.92, 1.12), clamp(uTrip * 0.36, 0.0, 0.45));
+    }
+    col += mix(vec3(0.58, 0.48, 1.25), vec3(0.42, 0.98, 1.45), clamp(uTrip * 0.6, 0.0, 1.0)) * uLightning * 0.65;
+    col += vec3(1.25, 0.64, 0.24) * uExplosionFlash * 0.42;
+
+    // Seamless atmospheric horizon fog blend
+    float fogAmt = smoothstep(950.0, 5600.0, dist);
+    vec3 fogCol = mix(vec3(0.82, 0.42, 0.21), vec3(0.18, 0.13, 0.26), uStorm);
+    if (uTrip > 0.05) {
+      fogCol = mix(fogCol, vec3(0.32, 0.09, 0.44), clamp(uTrip * 0.55, 0.0, 0.65));
+    }
+    col = mix(col, fogCol, fogAmt);
+
+    gl_FragColor = vec4(clamp(col, 0.0, 6.0), clamp(foamAlpha, 0.0, 0.90));
+  }
+`;
+
 interface StackPlacement {
   x: number;
   z: number;
@@ -751,10 +893,61 @@ function buildSeaMistCollarGeometry(placements: StackPlacement[]): THREE.Instanc
   return instGeo;
 }
 
+/**
+ * Builds a multi-ring annular white-water surf collar geometry in the XZ plane
+ * for GPU-instanced waterline foam around all 20 basalt sea-stacks.
+ */
+function buildSurfCollarGeometry(): THREE.BufferGeometry {
+  const angularSegs = 48;
+  const radialRings = 5;
+  const innerR = 26.0;
+  const outerR = 76.0;
+
+  const vertCount = (radialRings + 1) * (angularSegs + 1);
+  const positions = new Float32Array(vertCount * 3);
+  const uvs = new Float32Array(vertCount * 2);
+  const indices: number[] = [];
+
+  let vIdx = 0;
+  let uvIdx = 0;
+  for (let r = 0; r <= radialRings; r++) {
+    const rf = r / radialRings;
+    // Denser ring spacing near the rocky waterline where wave surge curves upward
+    const radius = innerR + (outerR - innerR) * (rf * rf * 0.45 + rf * 0.55);
+    for (let a = 0; a <= angularSegs; a++) {
+      const af = a / angularSegs;
+      const theta = af * Math.PI * 2;
+      positions[vIdx++] = Math.cos(theta) * radius;
+      positions[vIdx++] = 0;
+      positions[vIdx++] = Math.sin(theta) * radius;
+      uvs[uvIdx++] = af;
+      uvs[uvIdx++] = rf;
+    }
+  }
+
+  const stride = angularSegs + 1;
+  for (let r = 0; r < radialRings; r++) {
+    for (let a = 0; a < angularSegs; a++) {
+      const i0 = r * stride + a;
+      const i1 = i0 + 1;
+      const i2 = (r + 1) * stride + a;
+      const i3 = i2 + 1;
+      indices.push(i0, i2, i1, i1, i2, i3);
+    }
+  }
+
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+  geo.setAttribute('uv', new THREE.BufferAttribute(uvs, 2));
+  geo.setIndex(indices);
+  return geo;
+}
+
 export class SeaStacks {
   public readonly group = new THREE.Group();
 
   private readonly rockMat: THREE.ShaderMaterial;
+  private readonly surfMat: THREE.ShaderMaterial;
   private readonly mistMat: THREE.ShaderMaterial;
 
   constructor(sunDirection: THREE.Vector3) {
@@ -828,6 +1021,42 @@ export class SeaStacks {
     rockInst.instanceMatrix.needsUpdate = true;
     this.group.add(rockInst);
 
+    // Animated white-water surf collar foam around the waterline of all 20 sea-stacks (1 InstancedMesh)
+    this.surfMat = new THREE.ShaderMaterial({
+      vertexShader: SURF_VERT,
+      fragmentShader: SURF_FRAG,
+      uniforms: {
+        uTime: { value: 0 },
+        uSunDir: { value: sunDirection.clone() },
+        uStorm: { value: 0 },
+        uTrip: { value: 0 },
+        uLightning: { value: 0 },
+        uExplosionFlash: { value: 0 },
+      },
+      transparent: true,
+      depthWrite: false,
+      side: THREE.DoubleSide,
+      blending: THREE.NormalBlending,
+      polygonOffset: true,
+      polygonOffsetFactor: -1,
+      polygonOffsetUnits: -1,
+    });
+
+    const surfGeo = buildSurfCollarGeometry();
+    surfGeo.setAttribute('aStackSeed', new THREE.InstancedBufferAttribute(new Float32Array(stackSeeds), 1));
+    const surfInst = new THREE.InstancedMesh(surfGeo, this.surfMat, placements.length);
+    surfInst.frustumCulled = false;
+    surfInst.renderOrder = 1;
+    placements.forEach((p, idx) => {
+      dummy.position.set(p.x, 0, p.z);
+      dummy.scale.set(p.sx, 1, p.sz);
+      dummy.rotation.set(0, p.rotY, 0);
+      dummy.updateMatrix();
+      surfInst.setMatrixAt(idx, dummy.matrix);
+    });
+    surfInst.instanceMatrix.needsUpdate = true;
+    this.group.add(surfInst);
+
     // Drifting coastal sea-mist collars hugging the basalt splash zone
     this.mistMat = new THREE.ShaderMaterial({
       vertexShader: MIST_VERT,
@@ -863,6 +1092,12 @@ export class SeaStacks {
     this.rockMat.uniforms.uTrip.value = tripIntensity;
     this.rockMat.uniforms.uLightning.value = lightningFlash;
     this.rockMat.uniforms.uExplosionFlash.value = explosionFlash;
+
+    this.surfMat.uniforms.uTime.value = time;
+    this.surfMat.uniforms.uStorm.value = stormIntensity;
+    this.surfMat.uniforms.uTrip.value = tripIntensity;
+    this.surfMat.uniforms.uLightning.value = lightningFlash;
+    this.surfMat.uniforms.uExplosionFlash.value = explosionFlash;
 
     this.mistMat.uniforms.uTime.value = time;
     this.mistMat.uniforms.uStorm.value = stormIntensity;
