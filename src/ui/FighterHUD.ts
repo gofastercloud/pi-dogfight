@@ -4,12 +4,51 @@ import { FighterJet } from '../aircraft/FighterJet';
 const GUN_MUZZLE_SPEED = 920; // World units/s for M61A1 20mm Vulcan lead calculation
 const RWR_MAX_RANGE = 1450;   // World units mapped to the outer RWR threat ring
 const LEAD_TETHER_DASH = [4, 4];
+const THREAT_VECTOR_DASH = [3, 3];
 
 const HUD_FONT_COMPACT = '600 10px "SF Mono", "Fira Code", ui-monospace, monospace';
 const HUD_FONT_NORMAL = '600 11px "SF Mono", "Fira Code", ui-monospace, monospace';
+const HUD_FONT_ALERT_COMPACT = '700 10px "SF Mono", "Fira Code", ui-monospace, monospace';
+const HUD_FONT_ALERT_NORMAL = '700 11px "SF Mono", "Fira Code", ui-monospace, monospace';
 const RWR_FONT = '600 9.5px "SF Mono", "Fira Code", ui-monospace, monospace';
 const WPN_MISSILE_LABEL = 'WPN  AIM-9X PRISM';
 const WPN_GUN_LABEL = 'WPN  M61A1 VULCAN';
+const MISSILE_WARN_LABEL = '▲ MISSILE INBOUND ▲';
+const MISSILE_EVADE_LABEL = '▲ MISSILE INBOUND · EVADE ▲';
+const RWR_MSL_INBOUND_LABEL = 'RWR · MSL INBOUND';
+const RWR_MSL_WARN_LABEL = 'RWR · MSL WARN';
+const PILOT_OVERRIDE_LABEL = 'PILOT OVERRIDE';
+const AB_MAX_LABEL = 'AB MAX';
+const MIL_THR_LABEL = 'MIL THR';
+const LOCK_SHOOT_LABEL = 'LOCK SHOOT';
+const NO_LOCK_LABEL = 'NO LOCK';
+const HIT_CONFIRM_LABEL = 'HIT';
+const MSL_BLIP_LABEL = 'MSL';
+
+const SUPERSONIC_ACCENT = 'rgba(116, 242, 255, 0.96)';
+const SUPERSONIC_FAINT = 'rgba(116, 242, 255, 0.38)';
+const THREAT_CRIMSON = 'rgba(255, 48, 76, 0.96)';
+const THREAT_CRIMSON_SOFT = 'rgba(255, 48, 76, 0.52)';
+const AB_AMBER = 'rgba(255, 186, 68, 0.96)';
+
+export interface PilotHudState {
+  active: boolean;
+  kills: number;
+  flares: number;
+  lockProgress: number;
+  afterburner: boolean;
+  score?: number;
+  targetName?: string;
+}
+
+export interface FighterHudTelemetry {
+  heroVelocity?: THREE.Vector3;
+  heroAoA?: number;
+  incomingThreat?: number;
+  incomingMissilePos?: THREE.Vector3 | null;
+  hitConfirmFlash?: number;
+  pilotHud?: PilotHudState;
+}
 
 // Pre-computed 000–359 compass tape labels (zero per-frame string allocations)
 const DEGREE_LABELS: readonly string[] = Array.from({ length: 360 }, (_, deg) =>
@@ -32,6 +71,8 @@ export class FighterHUD {
   private viewW = 1280;
   private viewH = 720;
   private smoothedGLoad = 0;
+  private smoothedFpmX = 0;
+  private smoothedFpmY = 0;
 
   // Cached formatted HUD strings so unchanged telemetry avoids per-frame allocations
   private lastGKey = -1;
@@ -59,6 +100,22 @@ export class FighterHUD {
   private cachedFluxStr = 'FLUX 0%';
   private lastRwrThreatCount = -1;
   private cachedRwrStr = 'RWR · 0 TRK';
+  private lastAoaDeg = Number.NaN;
+  private cachedAoaStr = 'α 0°';
+  private lastHitAlphaKey = -1;
+  private cachedHitCol = 'rgba(255, 224, 102, 0.00)';
+  private lastThreatAlphaKey = -1;
+  private cachedThreatBorderCol = 'rgba(255, 48, 76, 0.92)';
+  private cachedThreatTextCol = 'rgba(255, 92, 114, 0.96)';
+  private lastPilotKills = -1;
+  private cachedPilotKillsStr = 'KILLS 00';
+  private lastPilotFlares = -1;
+  private cachedPilotFlaresStr = 'FLR 00';
+  private lastPilotLockPct = -1;
+  private lastPilotTargetName = '';
+  private cachedPilotLockStr = NO_LOCK_LABEL;
+  private lastPilotScore = Number.NaN;
+  private cachedPilotScoreStr = '';
   private readonly banditLabelCache: BanditHudLabelCache[] = [];
 
   // Pre-allocated scratch math objects (zero per-frame heap allocations)
@@ -71,6 +128,7 @@ export class FighterHUD {
   private readonly relVel = new THREE.Vector3();
   private readonly heroForward = new THREE.Vector3();
   private readonly heroRight = new THREE.Vector3();
+  private readonly heroUp = new THREE.Vector3();
   private readonly rwrOffset = new THREE.Vector3();
 
   constructor(canvas: HTMLCanvasElement) {
@@ -99,6 +157,7 @@ export class FighterHUD {
     tripIntensity: number,
     timeScale: number,
     beatPulse = 0,
+    telemetry?: FighterHudTelemetry,
   ): void {
     const w = this.viewW;
     const h = this.viewH;
@@ -109,6 +168,19 @@ export class FighterHUD {
     const cx = w * 0.5;
     const cy = h * 0.5;
     const isCompact = w < 780;
+    const incomingThreat = telemetry?.incomingThreat !== undefined
+      ? THREE.MathUtils.clamp(telemetry.incomingThreat, 0, 1)
+      : 0;
+    const incomingMissilePos = telemetry?.incomingMissilePos ?? null;
+    const hitConfirmFlash = telemetry?.hitConfirmFlash !== undefined
+      ? THREE.MathUtils.clamp(telemetry.hitConfirmFlash, 0, 1)
+      : 0;
+    const pilotHud = telemetry?.pilotHud;
+
+    // Precompute ownship body-frame axes once per frame (shared by FPM & RWR scope)
+    this.heroForward.set(0, 0, -1).applyQuaternion(hero.group.quaternion);
+    this.heroRight.set(1, 0, 0).applyQuaternion(hero.group.quaternion);
+    this.heroUp.set(0, 1, 0).applyQuaternion(hero.group.quaternion);
 
     // ------------------------------------------------------------------
     // 0. HIGH-G (9G+) PERIPHERAL TUNNEL-VISION DARKENING (UNDER SYMBOLOGY)
@@ -202,8 +274,11 @@ export class FighterHUD {
     }
     ctx.restore();
 
+    const machHundredths = Math.round((hero.speed / 128) * 100);
+    const isSupersonic = machHundredths >= 100;
+
     // Central gun boresight reticle / water-line pipper
-    ctx.strokeStyle = primary;
+    ctx.strokeStyle = isSupersonic ? SUPERSONIC_ACCENT : primary;
     ctx.beginPath();
     ctx.arc(cx, cy, 12, 0, Math.PI * 2);
     ctx.moveTo(cx - 24, cy);
@@ -214,17 +289,92 @@ export class FighterHUD {
     ctx.lineTo(cx, cy - 12);
     ctx.stroke();
 
+    // Flight Path Marker (FPM / velocity vector) offset from nose boresight
+    const vel = telemetry?.heroVelocity ?? hero.velocity;
+    const velSpeedSq = vel.lengthSq();
+    let aoaRad = 0;
+    let betaRad = 0;
+    if (velSpeedSq > 1e-4) {
+      const vFwd = Math.max(1e-3, vel.dot(this.heroForward));
+      const vRight = vel.dot(this.heroRight);
+      const vUp = vel.dot(this.heroUp);
+      aoaRad = telemetry?.heroAoA !== undefined ? telemetry.heroAoA : Math.atan2(-vUp, vFwd);
+      betaRad = Math.atan2(vRight, vFwd);
+    } else if (telemetry?.heroAoA !== undefined) {
+      aoaRad = telemetry.heroAoA;
+    }
+
+    const aoaDeg = (aoaRad * 180) / Math.PI;
+    const betaDeg = (betaRad * 180) / Math.PI;
+    const maxFpmX = Math.min(isCompact ? 76 : 130, w * 0.21);
+    const maxFpmY = Math.min(isCompact ? 96 : 135, h * 0.22);
+    const targetFpmX = THREE.MathUtils.clamp(betaDeg * 4.5, -maxFpmX, maxFpmX);
+    const targetFpmY = THREE.MathUtils.clamp(aoaDeg * 4.5, -maxFpmY, maxFpmY);
+    this.smoothedFpmX += (targetFpmX - this.smoothedFpmX) * 0.24;
+    this.smoothedFpmY += (targetFpmY - this.smoothedFpmY) * 0.24;
+    if (Math.abs(this.smoothedFpmX) < 0.05) this.smoothedFpmX = 0;
+    if (Math.abs(this.smoothedFpmY) < 0.05) this.smoothedFpmY = 0;
+
+    const fpmX = cx + this.smoothedFpmX;
+    const fpmY = cy + this.smoothedFpmY;
+    const fpmSep = Math.hypot(this.smoothedFpmX, this.smoothedFpmY);
+
+    // Subtle boresight-to-FPM tether when separated during high-AoA turns or Cobra
+    if (fpmSep > 18) {
+      ctx.save();
+      ctx.strokeStyle = faint;
+      ctx.lineWidth = 1.0;
+      ctx.setLineDash(LEAD_TETHER_DASH);
+      ctx.beginPath();
+      ctx.moveTo(cx, cy);
+      ctx.lineTo(fpmX, fpmY);
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    // Crisp collimated FPM symbol (6.5px ring, horizontal wings, vertical tail fin)
+    ctx.strokeStyle = primary;
+    ctx.lineWidth = 1.4;
+    ctx.beginPath();
+    ctx.arc(fpmX, fpmY, 6.5, 0, Math.PI * 2);
+    ctx.moveTo(fpmX - 15, fpmY);
+    ctx.lineTo(fpmX - 6.5, fpmY);
+    ctx.moveTo(fpmX + 6.5, fpmY);
+    ctx.lineTo(fpmX + 15, fpmY);
+    ctx.moveTo(fpmX, fpmY - 6.5);
+    ctx.lineTo(fpmX, fpmY - 13.5);
+    ctx.stroke();
+
+    // Compact cached AoA readout next to FPM only during meaningful separation
+    if (Math.abs(aoaDeg) >= 4 || fpmSep > 18) {
+      const aoaInt = Math.round(aoaDeg);
+      if (aoaInt !== this.lastAoaDeg) {
+        this.lastAoaDeg = aoaInt;
+        this.cachedAoaStr = aoaInt >= 0 ? `α +${aoaInt}°` : `α ${aoaInt}°`;
+      }
+      ctx.fillStyle = Math.abs(aoaInt) >= 22 ? AB_AMBER : primary;
+      ctx.textAlign = 'left';
+      ctx.fillText(this.cachedAoaStr, fpmX + 18, fpmY + 3.5);
+    }
+
+    // Hit-confirm reticle X-flash on Vulcan impacts
+    if (hitConfirmFlash > 0.01) {
+      this.drawHitConfirmFlash(ctx, cx, cy, hitConfirmFlash, true);
+    }
+
     // ------------------------------------------------------------------
-    // 2. TOP HEADING COMPASS TAPE
+    // 2. TOP HEADING COMPASS TAPE & MISSILE INBOUND RWR ALERT
     // ------------------------------------------------------------------
     const tapeW = Math.min(340, w * (isCompact ? 0.44 : 0.38));
     const tapeY = Math.max(54, h * 0.085);
     ctx.strokeStyle = faint;
+    ctx.lineWidth = 1.4;
     ctx.beginPath();
     ctx.moveTo(cx - tapeW / 2, tapeY);
     ctx.lineTo(cx + tapeW / 2, tapeY);
     ctx.stroke();
 
+    ctx.fillStyle = primary;
     ctx.textAlign = 'center';
     for (let offset = -30; offset <= 30; offset += 10) {
       const degVal = ((Math.round(headingDeg + offset) % 360) + 360) % 360;
@@ -241,11 +391,19 @@ export class FighterHUD {
     const headIdx = ((Math.round(headingDeg) % 360) + 360) % 360;
     ctx.fillText(DEGREE_LABELS[headIdx], cx, tapeY + 20);
 
+    // Flashing MISSILE INBOUND RWR warning banner when incomingThreat > 0
+    // Positioned cleanly below the .act-banner zone (9vh desktop / 6vh mobile)
+    if (incomingThreat > 0) {
+      const warnTopY = isCompact
+        ? Math.max(tapeY + 70, h * 0.175)
+        : Math.max(tapeY + 68, h * 0.185);
+      this.renderMissileWarningBanner(ctx, cx, warnTopY, time, incomingThreat, isCompact);
+    }
+
     // ------------------------------------------------------------------
     // 3. LEFT AIRSPEED / MACH / G-FORCE TELEMETRY COLUMN
     // ------------------------------------------------------------------
     const leftX = Math.max(20, w * 0.042);
-    const machHundredths = Math.round((hero.speed / 128) * 100);
     if (machHundredths !== this.lastMachHundredths) {
       this.lastMachHundredths = machHundredths;
       this.cachedMachStr = `MACH ${(machHundredths * 0.01).toFixed(2)}`;
@@ -276,7 +434,16 @@ export class FighterHUD {
     ctx.textAlign = 'left';
     ctx.fillStyle = primary;
     ctx.fillText(this.cachedKnotsStr, leftX, cy - 42);
-    ctx.fillText(this.cachedMachStr, leftX, cy - 24);
+    if (isSupersonic) {
+      // Mach 1.0+ sonic-punch colour accent & vertical indicator tick
+      ctx.fillStyle = SUPERSONIC_ACCENT;
+      ctx.fillRect(leftX - 6, cy - 33, 2.5, 11);
+      ctx.fillText(this.cachedMachStr, leftX, cy - 24);
+      ctx.fillStyle = SUPERSONIC_FAINT;
+      ctx.fillRect(leftX, cy - 20.5, isCompact ? 62 : 70, 1);
+    } else {
+      ctx.fillText(this.cachedMachStr, leftX, cy - 24);
+    }
     ctx.fillStyle = isOverG ? 'rgba(255, 76, 98, 0.96)' : primary;
     ctx.fillText(this.cachedGStr, leftX, cy - 6);
     ctx.fillStyle = primary;
@@ -550,6 +717,12 @@ export class FighterHUD {
             ctx.arc(lx, ly, onSolution ? 2.6 : 2.0, 0, Math.PI * 2);
             ctx.fill();
 
+            // Echo hit-confirm X-flash on the LCOS pipper when rounds impact
+            if (hitConfirmFlash > 0.01) {
+              this.drawHitConfirmFlash(ctx, lx, ly, hitConfirmFlash, false);
+            }
+
+            ctx.fillStyle = pipperCol;
             ctx.textAlign = 'center';
             ctx.fillText(onSolution ? 'SHOOT' : 'LEAD', lx, ly + pipperR + 13);
           }
@@ -560,7 +733,287 @@ export class FighterHUD {
     // ------------------------------------------------------------------
     // 6. CORNER RWR (RADAR WARNING RECEIVER) THREAT SCOPE
     // ------------------------------------------------------------------
-    this.renderRwrScope(ctx, w, h, time, hero, bandits, lockedTarget, isMissileLocked, primary, faint, beatPulse);
+    this.renderRwrScope(
+      ctx,
+      w,
+      h,
+      time,
+      hero,
+      bandits,
+      lockedTarget,
+      isMissileLocked,
+      primary,
+      faint,
+      beatPulse,
+      incomingThreat,
+      incomingMissilePos,
+    );
+
+    // ------------------------------------------------------------------
+    // 7. PILOT OVERRIDE COMBAT TELEMETRY STRIP (OPTIONAL INTERACTIVE MODE)
+    // ------------------------------------------------------------------
+    if (pilotHud?.active) {
+      this.renderPilotOverrideStrip(
+        ctx,
+        w,
+        h,
+        cx,
+        leftX,
+        tapeW,
+        tapeY,
+        isCompact,
+        hero,
+        pilotHud,
+        primary,
+        faint,
+      );
+    }
+
+    ctx.restore();
+  }
+
+  private drawHitConfirmFlash(
+    ctx: CanvasRenderingContext2D,
+    x: number,
+    y: number,
+    hit: number,
+    showLabel: boolean,
+  ): void {
+    const alphaKey = Math.round(hit * 25);
+    if (alphaKey !== this.lastHitAlphaKey) {
+      this.lastHitAlphaKey = alphaKey;
+      const alpha = (0.28 + (alphaKey / 25) * 0.72).toFixed(2);
+      this.cachedHitCol = `rgba(255, 224, 102, ${alpha})`;
+    }
+    const inner = 6 + (1 - hit) * 4;
+    const outer = 16 + (1 - hit) * 9;
+
+    ctx.save();
+    ctx.strokeStyle = this.cachedHitCol;
+    ctx.fillStyle = this.cachedHitCol;
+    ctx.lineWidth = 1.9 + hit * 1.1;
+    ctx.beginPath();
+    ctx.moveTo(x - outer, y - outer);
+    ctx.lineTo(x - inner, y - inner);
+    ctx.moveTo(x + inner, y - inner);
+    ctx.lineTo(x + outer, y - outer);
+    ctx.moveTo(x - outer, y + outer);
+    ctx.lineTo(x - inner, y + inner);
+    ctx.moveTo(x + inner, y + inner);
+    ctx.lineTo(x + outer, y + outer);
+    ctx.stroke();
+
+    if (showLabel && hit > 0.25) {
+      ctx.textAlign = 'center';
+      ctx.fillText(HIT_CONFIRM_LABEL, x, y + 29);
+    }
+    ctx.restore();
+  }
+
+  private renderMissileWarningBanner(
+    ctx: CanvasRenderingContext2D,
+    cx: number,
+    topY: number,
+    time: number,
+    incomingThreat: number,
+    isCompact: boolean,
+  ): void {
+    const flashWave = 0.5 + 0.5 * Math.sin(time * (12 + incomingThreat * 14));
+    const alphaKey = Math.round(flashWave * 20);
+    if (alphaKey !== this.lastThreatAlphaKey) {
+      this.lastThreatAlphaKey = alphaKey;
+      const norm = alphaKey / 20;
+      this.cachedThreatBorderCol = `rgba(255, 48, 76, ${(0.42 + norm * 0.56).toFixed(2)})`;
+      this.cachedThreatTextCol = `rgba(255, 96, 118, ${(0.48 + norm * 0.52).toFixed(2)})`;
+    }
+
+    const label = incomingThreat >= 0.65 && !isCompact ? MISSILE_EVADE_LABEL : MISSILE_WARN_LABEL;
+    const boxW = incomingThreat >= 0.65 && !isCompact ? 228 : isCompact ? 162 : 178;
+    const boxH = isCompact ? 20 : 22;
+    const bx = cx - boxW * 0.5;
+
+    ctx.save();
+    // High-contrast dark tactical backing strip
+    ctx.fillStyle = 'rgba(16, 3, 8, 0.86)';
+    ctx.fillRect(bx, topY, boxW, boxH);
+
+    // 1px crimson frame + corner ticks
+    ctx.strokeStyle = this.cachedThreatBorderCol;
+    ctx.lineWidth = 1.2;
+    ctx.strokeRect(bx, topY, boxW, boxH);
+
+    // Corner brackets for military-HUD sharpness
+    const bLen = 5;
+    ctx.strokeStyle = THREAT_CRIMSON;
+    ctx.lineWidth = 1.6;
+    ctx.beginPath();
+    ctx.moveTo(bx, topY + bLen);
+    ctx.lineTo(bx, topY);
+    ctx.lineTo(bx + bLen, topY);
+    ctx.moveTo(bx + boxW - bLen, topY);
+    ctx.lineTo(bx + boxW, topY);
+    ctx.lineTo(bx + boxW, topY + bLen);
+    ctx.moveTo(bx, topY + boxH - bLen);
+    ctx.lineTo(bx, topY + boxH);
+    ctx.lineTo(bx + bLen, topY + boxH);
+    ctx.moveTo(bx + boxW - bLen, topY + boxH);
+    ctx.lineTo(bx + boxW, topY + boxH);
+    ctx.lineTo(bx + boxW, topY + boxH - bLen);
+    ctx.stroke();
+
+    // Threat urgency progress bar along bottom interior edge
+    const fillW = Math.max(2, (boxW - 2) * incomingThreat);
+    ctx.fillStyle = THREAT_CRIMSON;
+    ctx.fillRect(bx + 1, topY + boxH - 2.5, fillW, 2);
+
+    // Flashing alert text
+    ctx.fillStyle = this.cachedThreatTextCol;
+    ctx.font = isCompact ? HUD_FONT_ALERT_COMPACT : HUD_FONT_ALERT_NORMAL;
+    ctx.textAlign = 'center';
+    ctx.fillText(label, cx, topY + (isCompact ? 13.5 : 14.5));
+    ctx.restore();
+  }
+
+  private renderPilotOverrideStrip(
+    ctx: CanvasRenderingContext2D,
+    w: number,
+    h: number,
+    cx: number,
+    leftX: number,
+    tapeW: number,
+    tapeY: number,
+    isCompact: boolean,
+    hero: FighterJet,
+    pilotHud: PilotHudState,
+    primary: string,
+    faint: string,
+  ): void {
+    // Place in top-left open zone on wide screens, or cleanly below the compass/RWR band on compact/mobile
+    // Never overlaps control dock (bottom), radio feed (lower-centre), or letterbox bars (top/bottom edges)
+    const availTopLeftW = cx - tapeW * 0.5 - leftX - 16;
+    const useTopLeft = !isCompact && availTopLeftW >= 220;
+    const stripW = useTopLeft ? Math.min(252, availTopLeftW) : Math.min(248, w - leftX * 2);
+    const stripH = isCompact ? 56 : 62;
+    const sx = leftX;
+    const sy = useTopLeft
+      ? Math.max(50, h * 0.078)
+      : Math.min(h * 0.5 - 118, Math.max(tapeY + 104, 178));
+
+    const kills = Math.max(0, Math.floor(pilotHud.kills));
+    if (kills !== this.lastPilotKills) {
+      this.lastPilotKills = kills;
+      this.cachedPilotKillsStr = kills < 10 ? `KILLS 0${kills}` : `KILLS ${kills}`;
+    }
+    const flares = Math.max(0, Math.floor(pilotHud.flares));
+    if (flares !== this.lastPilotFlares) {
+      this.lastPilotFlares = flares;
+      this.cachedPilotFlaresStr = flares < 10 ? `FLR 0${flares}` : `FLR ${flares}`;
+    }
+    const lockFrac = THREE.MathUtils.clamp(pilotHud.lockProgress, 0, 1);
+    const lockPct = Math.round(lockFrac * 100);
+    const targetName = pilotHud.targetName ?? '';
+    if (lockPct !== this.lastPilotLockPct || targetName !== this.lastPilotTargetName) {
+      this.lastPilotLockPct = lockPct;
+      this.lastPilotTargetName = targetName;
+      if (lockPct >= 100) {
+        this.cachedPilotLockStr = targetName ? `LOCK · ${targetName}` : LOCK_SHOOT_LABEL;
+      } else if (lockPct > 0) {
+        this.cachedPilotLockStr = targetName ? `TRK ${lockPct}% · ${targetName}` : `LOCK ${lockPct}%`;
+      } else {
+        this.cachedPilotLockStr = NO_LOCK_LABEL;
+      }
+    }
+    const hasScore = pilotHud.score !== undefined && Number.isFinite(pilotHud.score);
+    if (hasScore) {
+      const scoreInt = Math.max(0, Math.floor(pilotHud.score!));
+      if (scoreInt !== this.lastPilotScore) {
+        this.lastPilotScore = scoreInt;
+        this.cachedPilotScoreStr = `PTS ${scoreInt}`;
+      }
+    }
+
+    const accentCol = lockPct >= 100
+      ? THREAT_CRIMSON
+      : pilotHud.afterburner
+        ? AB_AMBER
+        : primary;
+
+    ctx.save();
+    // Translucent dark phosphor backing with 1px hairline border + 2px left accent bar
+    ctx.fillStyle = 'rgba(4, 12, 18, 0.54)';
+    ctx.fillRect(sx, sy, stripW, stripH);
+    ctx.strokeStyle = faint;
+    ctx.lineWidth = 1.0;
+    ctx.strokeRect(sx, sy, stripW, stripH);
+    ctx.fillStyle = accentCol;
+    ctx.fillRect(sx, sy, 2.5, stripH);
+
+    const padX = 9;
+    const innerR = sx + stripW - padX;
+    const row1Y = sy + (isCompact ? 14 : 15);
+    const row2Y = sy + (isCompact ? 31 : 34);
+    const row3Y = sy + (isCompact ? 47 : 52);
+
+    ctx.font = isCompact ? HUD_FONT_COMPACT : HUD_FONT_NORMAL;
+
+    // Row 1: PILOT OVERRIDE header + KILLS (and optional score)
+    ctx.textAlign = 'left';
+    ctx.fillStyle = accentCol;
+    ctx.fillText(PILOT_OVERRIDE_LABEL, sx + padX, row1Y);
+    ctx.textAlign = 'right';
+    ctx.fillStyle = primary;
+    ctx.fillText(this.cachedPilotKillsStr, innerR, row1Y);
+    if (hasScore && stripW >= 232) {
+      ctx.fillStyle = faint;
+      ctx.fillText(this.cachedPilotScoreStr, innerR - 62, row1Y);
+    }
+
+    // Subtle hairline separator under header
+    ctx.fillStyle = faint;
+    ctx.fillRect(sx + padX, row1Y + 4, stripW - padX * 2, 0.75);
+
+    // Row 2: Active lock status + lock progress micro-bar + flare count
+    ctx.textAlign = 'left';
+    const lockCol = lockPct >= 100 ? THREAT_CRIMSON : lockPct > 0 ? AB_AMBER : primary;
+    ctx.fillStyle = lockCol;
+    ctx.fillText(this.cachedPilotLockStr, sx + padX, row2Y);
+
+    ctx.textAlign = 'right';
+    const flareCol = flares === 0 ? THREAT_CRIMSON : flares <= 2 ? AB_AMBER : primary;
+    ctx.fillStyle = flareCol;
+    ctx.fillText(this.cachedPilotFlaresStr, innerR, row2Y);
+
+    // Compact lock progress bar between lock label and flare count when tracking
+    if (lockPct > 0 && !targetName) {
+      const barW = 42;
+      const barX = innerR - 50 - barW;
+      const barY = row2Y - 6.5;
+      ctx.fillStyle = 'rgba(255, 255, 255, 0.12)';
+      ctx.fillRect(barX, barY, barW, 4);
+      ctx.fillStyle = lockCol;
+      ctx.fillRect(barX, barY, barW * lockFrac, 4);
+    }
+
+    // Row 3: Throttle / Afterburner bar
+    const thrNorm = THREE.MathUtils.clamp(pilotHud.afterburner ? Math.max(0.82, hero.throttle) : hero.throttle, 0, 1);
+    const thrLabel = pilotHud.afterburner ? AB_MAX_LABEL : MIL_THR_LABEL;
+    ctx.textAlign = 'left';
+    ctx.fillStyle = pilotHud.afterburner ? AB_AMBER : primary;
+    ctx.fillText(thrLabel, sx + padX, row3Y);
+
+    const barStartX = sx + padX + (isCompact ? 50 : 54);
+    const barTotalW = Math.max(40, innerR - barStartX);
+    const barY = row3Y - 7;
+    const barH = 5;
+    ctx.fillStyle = 'rgba(255, 255, 255, 0.11)';
+    ctx.fillRect(barStartX, barY, barTotalW, barH);
+    ctx.fillStyle = pilotHud.afterburner ? AB_AMBER : primary;
+    ctx.fillRect(barStartX, barY, barTotalW * thrNorm, barH);
+
+    // Military MIL/AB detent tick at 80% of throttle bar
+    const detentX = barStartX + barTotalW * 0.8;
+    ctx.fillStyle = 'rgba(4, 12, 18, 0.85)';
+    ctx.fillRect(detentX, barY, 1.5, barH);
 
     ctx.restore();
   }
@@ -577,33 +1030,36 @@ export class FighterHUD {
     primary: string,
     faint: string,
     beatPulse: number,
+    incomingThreat: number,
+    incomingMissilePos: THREE.Vector3 | null,
   ): void {
     const r = Math.max(36, Math.min(54, Math.min(w, h) * 0.082));
     const marginX = Math.max(20, w * 0.032);
     const topOffset = Math.max(46, h * 0.082);
     const rx = w - marginX - r;
     const ry = topOffset + r;
+    const threatFlash = incomingThreat > 0 && Math.sin(time * (12 + incomingThreat * 14)) > -0.2;
 
     ctx.save();
 
     // Translucent dark phosphor backing disc
-    ctx.fillStyle = 'rgba(4, 12, 18, 0.44)';
+    ctx.fillStyle = threatFlash ? 'rgba(24, 6, 12, 0.56)' : 'rgba(4, 12, 18, 0.44)';
     ctx.beginPath();
     ctx.arc(rx, ry, r, 0, Math.PI * 2);
     ctx.fill();
 
     // Rotating phosphor sweep wedge
     const sweepAngle = (time * 2.1) % (Math.PI * 2);
-    ctx.fillStyle = 'rgba(72, 255, 180, 0.08)';
+    ctx.fillStyle = incomingThreat > 0 ? 'rgba(255, 58, 88, 0.11)' : 'rgba(72, 255, 180, 0.08)';
     ctx.beginPath();
     ctx.moveTo(rx, ry);
     ctx.arc(rx, ry, r - 1, sweepAngle - 0.55, sweepAngle);
     ctx.closePath();
     ctx.fill();
 
-    // Outer & inner range rings (outer rim subtly breathes with beatPulse)
-    ctx.strokeStyle = primary;
-    ctx.lineWidth = 1.2 + beatPulse * 0.8;
+    // Outer & inner range rings (outer rim pulses crimson on missile threat, else breathes with beatPulse)
+    ctx.strokeStyle = threatFlash ? THREAT_CRIMSON : primary;
+    ctx.lineWidth = (threatFlash ? 1.8 : 1.2) + beatPulse * 0.8;
     ctx.beginPath();
     ctx.arc(rx, ry, r, 0, Math.PI * 2);
     ctx.stroke();
@@ -633,10 +1089,7 @@ export class FighterHUD {
     ctx.closePath();
     ctx.stroke();
 
-    // Project alive bandits into ownship horizontal/forward radar plane (zero allocations)
-    this.heroForward.set(0, 0, -1).applyQuaternion(hero.group.quaternion);
-    this.heroRight.set(1, 0, 0).applyQuaternion(hero.group.quaternion);
-
+    // Project alive bandits into ownship horizontal/forward radar plane (using precomputed axes)
     let threatCount = 0;
     const maxPlotR = r * 0.84;
     for (let i = 0; i < bandits.length; i++) {
@@ -693,15 +1146,107 @@ export class FighterHUD {
       }
     }
 
+    // Incoming missile directional threat vector & chevron on RWR scope
+    if (incomingThreat > 0) {
+      if (incomingMissilePos) {
+        this.rwrOffset.subVectors(incomingMissilePos, hero.group.position);
+        const fwd = this.rwrOffset.dot(this.heroForward);
+        const right = this.rwrOffset.dot(this.heroRight);
+        const planarDist = Math.hypot(right, fwd);
+        const normDist = Math.min(1, planarDist / RWR_MAX_RANGE);
+        const dirR = planarDist > 1e-4 ? right / planarDist : 0;
+        const dirF = planarDist > 1e-4 ? fwd / planarDist : -1;
+
+        const mx = rx + dirR * normDist * maxPlotR;
+        const my = ry - dirF * normDist * maxPlotR;
+        const inwardAngle = Math.atan2(ry - my, rx - mx);
+
+        // Dashed inbound threat vector from missile to ownship centre
+        ctx.save();
+        ctx.strokeStyle = threatFlash ? THREAT_CRIMSON : THREAT_CRIMSON_SOFT;
+        ctx.lineWidth = 1.3;
+        ctx.setLineDash(THREAT_VECTOR_DASH);
+        ctx.beginPath();
+        ctx.moveTo(mx, my);
+        ctx.lineTo(rx, ry);
+        ctx.stroke();
+        ctx.restore();
+
+        // Inbound missile chevron pointing toward ownship
+        ctx.save();
+        ctx.translate(mx, my);
+        ctx.rotate(inwardAngle);
+        ctx.fillStyle = THREAT_CRIMSON;
+        ctx.strokeStyle = '#ffffff';
+        ctx.lineWidth = 0.8;
+        ctx.beginPath();
+        ctx.moveTo(6.5, 0);
+        ctx.lineTo(-4.5, -4.5);
+        ctx.lineTo(-2.0, 0);
+        ctx.lineTo(-4.5, 4.5);
+        ctx.closePath();
+        ctx.fill();
+        ctx.stroke();
+        ctx.restore();
+
+        // Perimeter azimuth chevron pointing inward on RWR ring edge
+        const edgeX = rx + dirR * (r + 3.5);
+        const edgeY = ry - dirF * (r + 3.5);
+        ctx.save();
+        ctx.translate(edgeX, edgeY);
+        ctx.rotate(inwardAngle);
+        ctx.fillStyle = threatFlash ? THREAT_CRIMSON : THREAT_CRIMSON_SOFT;
+        ctx.beginPath();
+        ctx.moveTo(5, 0);
+        ctx.lineTo(-3, -4);
+        ctx.lineTo(-3, 4);
+        ctx.closePath();
+        ctx.fill();
+        ctx.restore();
+
+        // Compact MSL tag offset outward from ownship centre so it never crowds the ownship delta
+        const tagR = Math.min(r - 9, normDist * maxPlotR + 11);
+        const tagX = rx + dirR * tagR;
+        const tagY = ry - dirF * tagR + 3;
+        ctx.fillStyle = THREAT_CRIMSON;
+        ctx.font = RWR_FONT;
+        ctx.textAlign = 'center';
+        ctx.fillText(MSL_BLIP_LABEL, tagX, tagY);
+      } else if (threatFlash) {
+        // Generic missile threat without 3D coordinates: pulsing perimeter warning chevrons
+        ctx.fillStyle = THREAT_CRIMSON;
+        for (let k = 0; k < 4; k++) {
+          const ang = k * (Math.PI * 0.5);
+          const ex = rx + Math.cos(ang) * (r + 3.5);
+          const ey = ry + Math.sin(ang) * (r + 3.5);
+          ctx.save();
+          ctx.translate(ex, ey);
+          ctx.rotate(ang + Math.PI);
+          ctx.beginPath();
+          ctx.moveTo(4.5, 0);
+          ctx.lineTo(-2.5, -3.5);
+          ctx.lineTo(-2.5, 3.5);
+          ctx.closePath();
+          ctx.fill();
+          ctx.restore();
+        }
+      }
+    }
+
     // Compact RWR status caption beneath scope
     if (threatCount !== this.lastRwrThreatCount) {
       this.lastRwrThreatCount = threatCount;
       this.cachedRwrStr = `RWR · ${threatCount} TRK`;
     }
-    ctx.fillStyle = threatCount > 0 && isMissileLocked ? 'rgba(255, 58, 92, 0.95)' : primary;
+    const rwrCaption = incomingThreat > 0
+      ? (incomingMissilePos ? RWR_MSL_INBOUND_LABEL : RWR_MSL_WARN_LABEL)
+      : this.cachedRwrStr;
+    ctx.fillStyle = incomingThreat > 0 || (threatCount > 0 && isMissileLocked)
+      ? THREAT_CRIMSON
+      : primary;
     ctx.textAlign = 'center';
     ctx.font = RWR_FONT;
-    ctx.fillText(this.cachedRwrStr, rx, ry + r + 13);
+    ctx.fillText(rwrCaption, rx, ry + r + 13);
 
     ctx.restore();
   }
