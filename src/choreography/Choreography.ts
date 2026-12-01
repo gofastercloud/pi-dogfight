@@ -3,6 +3,7 @@ import { FighterJet } from '../aircraft/FighterJet';
 import { BayhemVFX, GuidedMissile } from '../vfx/BayhemVFX';
 import { WorldEnvironment } from '../environment/WorldEnvironment';
 import { CameraDirector, CameraDirectorContext, CameraMode } from './CameraDirector';
+import type { AudioEngine } from '../audio/AudioEngine';
 
 export type { CameraMode } from './CameraDirector';
 
@@ -27,6 +28,8 @@ export interface ChoreographyCallbacks {
   onSfx: (key: string, volume?: number, pan?: number) => void;
   onActChange: (act: ActInfo) => void;
   onLockState: (locked: boolean, target: FighterJet | null) => void;
+  onRwrWarning?: (intensity: number) => void;
+  onCockpitWind?: (airspeed: number, gLoad: number) => void;
 }
 
 export const TOTAL_DURATION = 88.0;
@@ -122,8 +125,11 @@ const KILL_TIME_ACE = 69.45;
 
 const SCHEDULED_EVENTS: readonly (readonly [string, number])[] = [
   ['flyby1', 6.5],
+  ['mach_cone_1', 7.5],
   ['guns1', 20.8],
   ['kill_w2', KILL_TIME_W2],
+  ['enemy_missile_w3', 25.0],
+  ['enemy_missile_w4', 25.7],
   ['flares1', 27.4],
   ['missile_w1', 33.8],
   ['kill_w1_fallback', KILL_TIME_W1],
@@ -133,11 +139,16 @@ const SCHEDULED_EVENTS: readonly (readonly [string, number])[] = [
   ['missile_w4', 46.2],
   ['kill_w3_fallback', KILL_TIME_W3],
   ['kill_w4_fallback', KILL_TIME_W4],
+  ['enemy_missile_ace1', 53.8],
+  ['enemy_missile_ace2', 54.6],
   ['cobra_boom', 56.8],
   ['macross_salvo', 64.0],
   ['kill_ace_fallback', KILL_TIME_ACE],
   ['finale_boom', 81.2],
+  ['mach_cone_2', 81.5],
 ];
+
+const BANDIT_LOD_NEAR_DIST_SQ = 120 * 120;
 
 export class DogfightChoreography {
   public readonly hero: FighterJet;
@@ -157,6 +168,13 @@ export class DogfightChoreography {
   public lockedTarget: FighterJet | null = null;
   public isMissileLocked = false;
 
+  // Exposed kinetic flight & combat telemetry for HUD & audio consumers (zero allocations)
+  public readonly heroVelocity = new THREE.Vector3(0, 0, -160);
+  public heroAoA = 0;
+  public incomingMissilePos: THREE.Vector3 | null = null;
+  public incomingThreat = 0;
+  public hitConfirmFlash = 0;
+
   private readonly director = new CameraDirector();
   private readonly heroCurve: THREE.CatmullRomCurve3;
   private readonly idleHeroCurve: THREE.CatmullRomCurve3;
@@ -165,15 +183,28 @@ export class DogfightChoreography {
   private readonly vfx: BayhemVFX;
   private readonly env: WorldEnvironment;
   private readonly callbacks: ChoreographyCallbacks;
+  private audio: AudioEngine | null = null;
 
   private readonly debrisTrails: DebrisTrailSlot[] = [];
+  private readonly enemyMissiles: (GuidedMissile | null)[] = [null, null, null, null];
 
   private hasLaunchedOrReset = false;
   private currentActIdx = -1;
   private featuredMissile: GuidedMissile | null = null;
   private gunTimer = 0;
+  private impactTimer = 0;
+  private enemyGunTimer = 0;
   private sprayTimer = 0;
   private lastIsPlaying = false;
+  private lastCurvePitchRate = 0;
+
+  // Second-order spring-damped hero AoA / roll / pitch inertia state
+  private heroRollSpring = 0;
+  private heroRollVel = 0;
+  private heroAoASpring = 0;
+  private heroAoAVel = 0;
+  private heroPitchSpring = 0;
+  private heroPitchVel = 0;
 
   // Pre-allocated scratch vectors & reusable structures (zero per-frame heap allocations)
   private readonly _pos = new THREE.Vector3();
@@ -186,6 +217,9 @@ export class DogfightChoreography {
   private readonly _offset = new THREE.Vector3();
   private readonly _launchDir = new THREE.Vector3();
   private readonly _secPos = new THREE.Vector3();
+  private readonly _impactPos = new THREE.Vector3();
+  private readonly _impactNormal = new THREE.Vector3();
+  private readonly _incomingMissilePos = new THREE.Vector3();
   private readonly _w2KillPos = new THREE.Vector3(10, 165, -1480);
   private readonly _supernovaFocus = new THREE.Vector3(35, 528, -1545);
   private readonly _updateResult = { tripIntensity: 0 };
@@ -196,10 +230,12 @@ export class DogfightChoreography {
     vfx: BayhemVFX,
     env: WorldEnvironment,
     callbacks: ChoreographyCallbacks,
+    audio?: AudioEngine,
   ) {
     this.vfx = vfx;
     this.env = env;
     this.callbacks = callbacks;
+    this.audio = audio ?? null;
 
     this.hero = new FighterJet('viper1', 'VIPER-1', 'hero');
     const w1 = new FighterJet('wraith1', 'WRAITH-1', 'bandit');
@@ -396,7 +432,46 @@ export class DogfightChoreography {
       cameraShake: 0,
       speedIntensity: 0,
       shockImpact: 0,
+      heroAoA: 0,
     };
+  }
+
+  /** Optional direct binding to AudioEngine for RWR, cockpit wind, Mach booms, and hull impacts. */
+  public setAudioEngine(audio: AudioEngine | null): void {
+    this.audio = audio;
+  }
+
+  private emitMachBoom(pan: number, volume: number): void {
+    if (this.audio) {
+      this.audio.triggerMachBoom(pan, volume);
+    } else {
+      this.callbacks.onSfx('sfx_sonic_boom', volume, pan);
+    }
+  }
+
+  private emitHullImpact(pan: number, volume: number): void {
+    if (this.audio) {
+      this.audio.triggerHullImpact(pan, volume);
+    } else {
+      this.callbacks.onSfx('sfx_hull_impact', volume, pan);
+    }
+  }
+
+  private driveAudioTelemetry(rwrIntensity: number, airspeed: number, gLoad: number): void {
+    this.audio?.setRwrWarning(rwrIntensity);
+    this.callbacks.onRwrWarning?.(rwrIntensity);
+    this.audio?.setCockpitWind(airspeed, gLoad);
+    this.callbacks.onCockpitWind?.(airspeed, gLoad);
+  }
+
+  private updateBanditLod(camera: THREE.PerspectiveCamera): void {
+    this.hero.setLod(true);
+    const camPos = camera.position;
+    for (let i = 0; i < this.bandits.length; i++) {
+      const b = this.bandits[i];
+      if (!b.alive) continue;
+      b.setLod(b.group.position.distanceToSquared(camPos) < BANDIT_LOD_NEAR_DIST_SQ);
+    }
   }
 
   public reset(toTime = 0): void {
@@ -408,8 +483,24 @@ export class DogfightChoreography {
     this.currentActIdx = -1;
     this.cameraShake = 0;
     this.gunTimer = 0;
+    this.impactTimer = 0;
+    this.enemyGunTimer = 0;
     this.sprayTimer = 0;
+    this.heroAoA = 0;
+    this.heroRollSpring = 0;
+    this.heroRollVel = 0;
+    this.heroAoASpring = 0;
+    this.heroAoAVel = 0;
+    this.heroPitchSpring = 0;
+    this.heroPitchVel = 0;
+    this.incomingMissilePos = null;
+    this.incomingThreat = 0;
+    this.hitConfirmFlash = 0;
+    for (let i = 0; i < this.enemyMissiles.length; i++) {
+      this.enemyMissiles[i] = null;
+    }
     this.director.reset();
+    this.driveAudioTelemetry(0, 0, 1);
 
     for (let i = 0; i < this.debrisTrails.length; i++) {
       this.debrisTrails[i].active = false;
@@ -437,7 +528,7 @@ export class DogfightChoreography {
 
     // Snap all jet world transforms immediately so scrubbed camera/VFX states are exact
     this.updateAtmosphereAndTrip(this.currentTime);
-    this.updateJetPoses(this.currentTime, 0.016, this.currentTime, this.autoTripIntensity);
+    this.updateJetPoses(this.currentTime, 0, this.currentTime, this.autoTripIntensity);
     this.sampleBanditAt(1, KILL_TIME_W2, this._w2KillPos, this._fwd);
     this.sampleBanditAt(4, 69.25, this._supernovaFocus, this._fwd);
 
@@ -493,6 +584,7 @@ export class DogfightChoreography {
 
     const nextU = closed ? (cu + 0.014) % 1 : Math.min(0.999, cu + 0.014);
     curve.getTangentAt(nextU, this._nextTangent);
+    this.lastCurvePitchRate = this._nextTangent.y - this._tangent.y;
     const crossY = this._tangent.x * this._nextTangent.z - this._tangent.z * this._nextTangent.x;
     return THREE.MathUtils.clamp(crossY * 14.5, -1.25, 1.25);
   }
@@ -529,23 +621,73 @@ export class DogfightChoreography {
     const uHero = THREE.MathUtils.clamp(t / TOTAL_DURATION, 0, 1);
     const pos = this._pos;
     const fwd = this._fwd;
-    let heroBank = this.sampleFlight(this.heroCurve, uHero, pos, fwd, false);
+    const baseBank = this.sampleFlight(this.heroCurve, uHero, pos, fwd, false);
+    const pitchRate = this.lastCurvePitchRate;
 
     // Signature hero stunts: monotonic Act I barrel roll, Act IV inverted Cobra, Act V victory roll
-    let extraPitch = 0;
-    if (t > 9.4 && t < 12.6) {
+    // Accumulate completed 2π rolls so targetBank stays continuous across t=12.6s and t=80.3s
+    let targetBank = baseBank;
+    let cobraAoA = 0;
+    if (t >= 12.6) {
+      targetBank += Math.PI * 2;
+    } else if (t > 9.4) {
       const p = (t - 9.4) / 3.2;
-      heroBank += THREE.MathUtils.smoothstep(p, 0, 1) * Math.PI * 2;
-    } else if (t > 56.2 && t < 63.0) {
+      targetBank += THREE.MathUtils.smoothstep(p, 0, 1) * Math.PI * 2;
+    }
+    if (t > 56.2 && t < 63.0) {
       // Inverted Pugachev's Cobra!
       const p = (t - 56.2) / 6.8;
       const bell = Math.sin(p * Math.PI);
-      heroBank += Math.PI * bell;
-      extraPitch = bell * 0.92;
-    } else if (t > 76.8 && t < 80.3) {
-      const p = (t - 76.8) / 3.5;
-      heroBank += p * Math.PI * 2;
+      targetBank += Math.PI * bell;
+      cobraAoA = bell * 0.92;
     }
+    if (t >= 80.3) {
+      targetBank += Math.PI * 2;
+    } else if (t > 76.8) {
+      const p = (t - 76.8) / 3.5;
+      targetBank += p * Math.PI * 2;
+    }
+
+    // Target aerodynamic AoA (high-G turn slip during live flight + Pugachev's Cobra nose-up) and pitch inertia
+    const hardTurnFactor = Math.max(0, Math.abs(baseBank) - 0.35);
+    const turnAoA =
+      motionDt > 0.0001
+        ? Math.min(0.18, hardTurnFactor * 0.16 + Math.max(0, this.hero.gForce - 2.0) * 0.022)
+        : 0;
+    const targetAoA = turnAoA + cobraAoA;
+    const targetPitch =
+      motionDt > 0.0001 ? THREE.MathUtils.clamp(pitchRate * 0.55, -0.08, 0.10) : 0;
+
+    // Second-order spring-damped roll / AoA / pitch inertia (snap deterministically when paused/scrubbed)
+    if (motionDt <= 0.0001) {
+      this.heroRollSpring = targetBank;
+      this.heroRollVel = 0;
+      this.heroAoASpring = targetAoA;
+      this.heroAoAVel = 0;
+      this.heroPitchSpring = targetPitch;
+      this.heroPitchVel = 0;
+    } else {
+      const stepDt = Math.min(motionDt, 0.033);
+      // Roll spring: wn=9.5 rad/s, zeta=0.74 (shortest-angle error wrap in [-π, π])
+      let rollErr = (targetBank - this.heroRollSpring) % (Math.PI * 2);
+      if (rollErr > Math.PI) rollErr -= Math.PI * 2;
+      else if (rollErr < -Math.PI) rollErr += Math.PI * 2;
+      const rollAccel = rollErr * 90.25 - this.heroRollVel * 14.06;
+      this.heroRollVel += rollAccel * stepDt;
+      this.heroRollSpring += this.heroRollVel * stepDt;
+
+      // AoA spring: wn=7.2 rad/s, zeta=0.68 (visibly pulls nose-up slip in hard turns & Cobra)
+      const aoaAccel = (targetAoA - this.heroAoASpring) * 51.84 - this.heroAoAVel * 9.79;
+      this.heroAoAVel += aoaAccel * stepDt;
+      this.heroAoASpring += this.heroAoAVel * stepDt;
+
+      // Pitch inertia spring: wn=8.0 rad/s, zeta=0.75
+      const pitchAccel = (targetPitch - this.heroPitchSpring) * 64.0 - this.heroPitchVel * 12.0;
+      this.heroPitchVel += pitchAccel * stepDt;
+      this.heroPitchSpring += this.heroPitchVel * stepDt;
+    }
+
+    this.heroAoA = this.heroAoASpring;
 
     this.hero.throttle =
       t < 5.0 ? 0.92 + t * 0.08 : t > 79.5 ? 1.48 : 1.18 + Math.sin(t * 1.45) * 0.15;
@@ -563,7 +705,23 @@ export class DogfightChoreography {
       1.2,
     );
 
-    this.hero.setPoseFromMotion(pos, fwd, heroBank, Math.max(motionDt, 0.016), extraPitch);
+    const totalExtraPitch = this.heroAoASpring + this.heroPitchSpring;
+    this.hero.setPoseFromMotion(pos, fwd, this.heroRollSpring, Math.max(motionDt, 0.016), totalExtraPitch);
+
+    // Expose true flight-path velocity vector (distinct from high-AoA nose boresight)
+    if (motionDt > 0.0001 && this.hero.velocity.lengthSq() > 100) {
+      this.heroVelocity.copy(this.hero.velocity);
+    } else {
+      this.heroVelocity.copy(fwd).multiplyScalar(Math.max(120, this.hero.speed));
+    }
+
+    // Drive hero LEX vortex condensation sheets from G-load and spring-damped AoA
+    const heroLex = THREE.MathUtils.clamp(
+      (this.hero.gForce - 1.8) / 4.8 + Math.max(0, this.heroAoA - 0.04) * 1.45,
+      0,
+      1,
+    );
+    this.hero.setLexIntensity(heroLex);
     this.hero.updateVisuals(realTime, tripIntensity);
 
     // Update all 5 bandits along their choreographed intercept splines
@@ -577,6 +735,12 @@ export class DogfightChoreography {
       b.throttle = i === 4 ? 1.35 : 1.08;
       b.vaporIntensity = i === 4 && t > 52 && t < 68 ? 0.48 : 0;
       b.setPoseFromMotion(pos, fwd, bBank, Math.max(motionDt, 0.016));
+      const bLex = THREE.MathUtils.clamp(
+        (b.gForce - 2.2) / 5.2 + Math.abs(bBank) * 0.35,
+        0,
+        1,
+      );
+      b.setLexIntensity(bLex);
       b.updateVisuals(realTime, tripIntensity);
     }
   }
@@ -590,7 +754,10 @@ export class DogfightChoreography {
     this.hero.throttle = 1.18 + Math.sin(realTime * 1.2) * 0.12;
     this.hero.vaporIntensity = 0.25 * Math.max(0, Math.sin(realTime * 0.75));
     this.speedIntensity = 0.42;
-    this.hero.setPoseFromMotion(this._pos, this._fwd, bank, safeDt, 0);
+    this.heroAoA = Math.min(0.14, Math.abs(bank) * 0.12);
+    this.hero.setPoseFromMotion(this._pos, this._fwd, bank, safeDt, this.heroAoA);
+    this.heroVelocity.copy(this._fwd).multiplyScalar(Math.max(120, this.hero.speed));
+    this.hero.setLexIntensity(THREE.MathUtils.clamp(Math.abs(bank) * 0.45, 0, 0.6));
     this.hero.updateVisuals(realTime, tripIntensity);
 
     // Distant bandits cruising high above the golden ocean canyon during idle preview
@@ -659,9 +826,9 @@ export class DogfightChoreography {
       slot.vel.set(0, -18, -110);
     }
     slot.vel.multiplyScalar(0.62);
-    slot.vel.y -= 16;
+    slot.vel.y -= 28;
     slot.age = 0;
-    slot.duration = 3.6;
+    slot.duration = 4.8;
     slot.emitAccum = 0;
     slot.splashed = false;
     slot.prism = prism;
@@ -681,13 +848,14 @@ export class DogfightChoreography {
       }
 
       // Ballistic tumbling wreckage descent under gravity
-      d.vel.y -= 48 * simDt;
+      d.vel.y -= 52 * simDt;
       d.vel.multiplyScalar(Math.max(0, 1 - 0.22 * simDt));
       d.pos.addScaledVector(d.vel, simDt);
 
       if (!d.splashed && d.pos.y <= 10) {
         d.splashed = true;
-        d.pos.y = 10;
+        d.pos.y = 1.0;
+        this.vfx.spawnOceanSplash(d.pos, d.prism ? 1.85 : 1.4);
         this.env.triggerOceanShockwave(d.pos, 0.72);
         d.active = false;
         continue;
@@ -749,8 +917,13 @@ export class DogfightChoreography {
     if (!w2.alive) return;
     this._w2KillPos.copy(w2.group.position);
     w2.alive = false;
+    this.hitConfirmFlash = 1.0;
     this.vfx.spawnExplosion(this._w2KillPos, 58, false, tripIntensity);
     this.spawnDebrisTrail(1, this._w2KillPos, w2.velocity, false);
+    if (this._w2KillPos.y < 185) {
+      this._secPos.set(this._w2KillPos.x, 1.0, this._w2KillPos.z);
+      this.vfx.spawnOceanSplash(this._secPos, 1.5);
+    }
     this.env.triggerOceanShockwave(this._w2KillPos, 0.95);
     this.callbacks.onSfx('sfx_explosion', 1.0, -0.1);
     this.cameraShake = Math.max(this.cameraShake, 1.3);
@@ -760,8 +933,13 @@ export class DogfightChoreography {
     const w1 = this.bandits[0];
     if (!w1.alive) return;
     w1.alive = false;
+    this.hitConfirmFlash = 1.0;
     this.vfx.spawnExplosion(hitPos, 60, false, tripIntensity);
     this.spawnDebrisTrail(0, hitPos, w1.velocity, tripIntensity > 0.3);
+    if (hitPos.y < 185) {
+      this._secPos.set(hitPos.x, 1.0, hitPos.z);
+      this.vfx.spawnOceanSplash(this._secPos, 1.35);
+    }
     this.env.triggerOceanShockwave(hitPos, 0.85);
     this.callbacks.onSfx('sfx_explosion', 0.96, -0.25);
     this.cameraShake = Math.max(this.cameraShake, 1.2);
@@ -772,6 +950,7 @@ export class DogfightChoreography {
     if (!w3.alive) return;
     w3.alive = false;
     this.featuredMissile = null;
+    this.hitConfirmFlash = 1.0;
     this.vfx.spawnExplosion(hitPos, 66, false, tripIntensity);
     this.spawnDebrisTrail(2, hitPos, w3.velocity, true);
     this.env.triggerOceanShockwave(hitPos, 0.9);
@@ -783,6 +962,7 @@ export class DogfightChoreography {
     const w4 = this.bandits[3];
     if (!w4.alive) return;
     w4.alive = false;
+    this.hitConfirmFlash = 1.0;
     this.vfx.spawnExplosion(hitPos, 72, false, tripIntensity);
     this.spawnDebrisTrail(3, hitPos, w4.velocity, true);
     this.env.triggerOceanShockwave(hitPos, 1.0);
@@ -794,6 +974,7 @@ export class DogfightChoreography {
     if (!this.ace.alive) return;
     this.ace.alive = false;
     this.featuredMissile = null;
+    this.hitConfirmFlash = 1.0;
     this._supernovaFocus.copy(hitPos);
 
     // Colossal thermobaric supernova sky detonation + twin cascading shock blasts
@@ -807,6 +988,109 @@ export class DogfightChoreography {
     this.env.triggerOceanShockwave(hitPos, 1.95);
     this.callbacks.onSfx('sfx_supernova', 1.0, 0);
     this.cameraShake = 2.2;
+  }
+
+  private launchEnemySeekerMissile(
+    slotIdx: number,
+    id: string,
+    shooter: FighterJet,
+    speed: number,
+    sideSign: number,
+    tripIntensity: number,
+  ): void {
+    if (!shooter.alive) return;
+    this._offset.set(sideSign * 4.5, -1.2, 0).applyQuaternion(shooter.group.quaternion);
+    this._origin.copy(shooter.group.position).add(this._offset);
+    this._initVel.subVectors(this.hero.group.position, this._origin);
+    if (this._initVel.lengthSq() < 1) {
+      this._initVel.set(0, 0, -1).applyQuaternion(shooter.group.quaternion);
+    } else {
+      this._initVel.normalize();
+    }
+    this._initVel.multiplyScalar(speed * 0.85);
+    this.callbacks.onSfx('sfx_missile', 0.78, sideSign * 0.35);
+    this.enemyMissiles[slotIdx] = this.vfx.launchMissile(
+      id,
+      this._origin,
+      this._initVel,
+      this.hero,
+      false,
+      speed,
+      (hitPos) => {
+        // Near-miss / decoy airburst — never kills Viper-1
+        this.vfx.spawnExplosion(hitPos, 28, false, tripIntensity);
+        if (hitPos.y < 140) {
+          this._secPos.set(hitPos.x, 1.0, hitPos.z);
+          this.vfx.spawnOceanSplash(this._secPos, 1.15);
+        }
+        this.cameraShake = Math.max(this.cameraShake, 0.55);
+      },
+    );
+  }
+
+  private decoyIncomingMissiles(): void {
+    const heroPos = this.hero.group.position;
+    const heroQ = this.hero.group.quaternion;
+    for (let i = 0; i < this.enemyMissiles.length; i++) {
+      const m = this.enemyMissiles[i];
+      if (!m || !m.alive || !m.id.startsWith('em_')) {
+        this.enemyMissiles[i] = null;
+        continue;
+      }
+      // Break lock onto decoy flare cloud off Viper-1's flank so seeker veers past safely
+      m.target = null;
+      const side = i % 2 === 0 ? -1 : 1;
+      this._offset.set(side * 42, -16, 48).applyQuaternion(heroQ);
+      m.targetPoint.copy(heroPos).add(this._offset);
+    }
+  }
+
+  private updateIncomingThreat(t: number, dt: number): void {
+    const heroPos = this.hero.group.position;
+    let closest: GuidedMissile | null = null;
+    let closestDistSq = Infinity;
+
+    for (let i = 0; i < this.enemyMissiles.length; i++) {
+      const m = this.enemyMissiles[i];
+      if (!m || !m.alive || !m.id.startsWith('em_')) {
+        this.enemyMissiles[i] = null;
+        continue;
+      }
+      const distSq = m.pos.distanceToSquared(heroPos);
+      if (m.target === this.hero || distSq < 360 * 360) {
+        if (distSq < closestDistSq) {
+          closestDistSq = distSq;
+          closest = m;
+        }
+      }
+    }
+
+    let missileThreat = 0;
+    if (closest) {
+      this._incomingMissilePos.copy(closest.pos);
+      this.incomingMissilePos = this._incomingMissilePos;
+      if (closest.target === this.hero) {
+        const dist = Math.sqrt(closestDistSq);
+        missileThreat = THREE.MathUtils.clamp(1.05 - dist / 950, 0.35, 1.0);
+      } else {
+        missileThreat = 0.15;
+      }
+    } else {
+      this.incomingMissilePos = null;
+    }
+
+    const tracerThreat =
+      (t >= 24.8 && t <= 27.35) || (t >= 52.2 && t <= 56.6 && this.ace.alive) ? 0.45 : 0;
+    const targetThreat = Math.max(missileThreat, tracerThreat);
+    const rate = targetThreat > this.incomingThreat ? 10.0 : 4.5;
+    this.incomingThreat = THREE.MathUtils.lerp(
+      this.incomingThreat,
+      targetThreat,
+      Math.min(1, dt * rate),
+    );
+    if (this.incomingThreat < 0.005 && targetThreat === 0) {
+      this.incomingThreat = 0;
+    }
   }
 
   public update(
@@ -828,8 +1112,13 @@ export class DogfightChoreography {
       this.stormIntensity = 0.08;
       this.autoTripIntensity = 0.12;
       this.timeScale = 1.0;
+      this.incomingThreat = 0;
+      this.incomingMissilePos = null;
+      this.hitConfirmFlash = 0;
       this.updatePreLaunchIdle(rawDt, realTime, tripIntensity);
       this.updateCameraInternal(rawDt, realTime, camera, camMode, false, false, true);
+      this.updateBanditLod(camera);
+      this.driveAudioTelemetry(0, 0, 1);
       this._updateResult.tripIntensity = tripIntensity;
       return this._updateResult;
     }
@@ -894,6 +1183,16 @@ export class DogfightChoreography {
         this.env.triggerOceanShockwave(this.hero.group.position, 0.75);
       }
 
+      // Act I: Supersonic Prandtl-Glauert Mach-1 vapour cone punch + double-boom shockwave
+      if (t >= 7.5 && !this.triggeredEvents.has('mach_cone_1')) {
+        this.triggeredEvents.add('mach_cone_1');
+        this._launchDir.set(0, 0, -1).applyQuaternion(this.hero.group.quaternion);
+        this.vfx.triggerMachCone(this.hero.group.position, this._launchDir, 1.25);
+        this.emitMachBoom(0.05, 0.95);
+        this.cameraShake = Math.max(this.cameraShake, 0.78);
+        this.env.triggerOceanShockwave(this.hero.group.position, 0.85);
+      }
+
       // Act II: 20mm Vulcan rotary cannon burst ripping into WRAITH-2 (t=20.8–24.45s)
       if (t >= 20.8 && t <= 24.45 && this.bandits[1].alive) {
         if (!this.triggeredEvents.has('guns1')) {
@@ -907,6 +1206,30 @@ export class DogfightChoreography {
           this.vfx.fireVulcanBurst(this.hero, this._aim, 3);
           this.cameraShake = Math.max(this.cameraShake, 0.36);
         }
+
+        // 20mm metallic hull-impact sparks & acoustic hull-hit confirmation on WRAITH-2 (t=21.2–24.2s)
+        if (t >= 21.2 && t <= 24.2) {
+          this.impactTimer += rawDt;
+          if (this.impactTimer >= 0.135) {
+            this.impactTimer = 0;
+            const w2Pos = this.bandits[1].group.position;
+            this._impactPos.set(
+              w2Pos.x + (Math.random() - 0.5) * 4.5,
+              w2Pos.y + (Math.random() - 0.5) * 2.5,
+              w2Pos.z + (Math.random() - 0.5) * 5.0,
+            );
+            this._impactNormal.subVectors(this.hero.group.position, w2Pos);
+            if (this._impactNormal.lengthSq() < 1e-4) {
+              this._impactNormal.set(0, 1, 0);
+            } else {
+              this._impactNormal.normalize();
+            }
+            this.vfx.spawnImpactSparks(this._impactPos, this._impactNormal);
+            this.emitHullImpact((Math.random() - 0.5) * 0.25, 0.85);
+            this.hitConfirmFlash = 1.0;
+            this.bandits[1].health = Math.max(0.08, this.bandits[1].health - 0.045);
+          }
+        }
       }
 
       // Kill #1: WRAITH-2 wing-shear fireball in slow-mo!
@@ -915,10 +1238,39 @@ export class DogfightChoreography {
         this.killWraith2(tripIntensity);
       }
 
-      // VIPER-1 pops golden decoy flare blossom banking clear of fireball
+      // Incoming WRAITH-3/4 tracer bursts & seeker missiles ahead of Viper-1's flare dump (t=24.8–27.35s)
+      if (t >= 24.8 && t <= 27.35) {
+        this.enemyGunTimer += rawDt;
+        if (this.enemyGunTimer >= 0.14) {
+          this.enemyGunTimer = 0;
+          const shooter =
+            Math.floor(t * 7) % 2 === 0 && this.bandits[2].alive
+              ? this.bandits[2]
+              : this.bandits[3].alive
+                ? this.bandits[3]
+                : null;
+          if (shooter) {
+            this._aim.subVectors(this.hero.group.position, shooter.group.position);
+            this._aim.x += (shooter === this.bandits[2] ? -9 : 9);
+            this._aim.y += 4;
+            this.vfx.fireVulcanBurst(shooter, this._aim, 2);
+          }
+        }
+      }
+      if (t >= 25.0 && !this.triggeredEvents.has('enemy_missile_w3')) {
+        this.triggeredEvents.add('enemy_missile_w3');
+        this.launchEnemySeekerMissile(0, 'em_w3', this.bandits[2], 195, -1, tripIntensity);
+      }
+      if (t >= 25.7 && !this.triggeredEvents.has('enemy_missile_w4')) {
+        this.triggeredEvents.add('enemy_missile_w4');
+        this.launchEnemySeekerMissile(1, 'em_w4', this.bandits[3], 200, 1, tripIntensity);
+      }
+
+      // VIPER-1 pops golden decoy flare blossom banking clear of fireball & decoys incoming seekers
       if (t >= 27.4 && !this.triggeredEvents.has('flares1')) {
         this.triggeredEvents.add('flares1');
         this.vfx.popDecoyFlares(this.hero, 14);
+        this.decoyIncomingMissiles();
         this.callbacks.onSfx('sfx_flares', 0.88, 0.1);
       }
 
@@ -1010,22 +1362,31 @@ export class DogfightChoreography {
         this.killWraith4(this.bandits[3].group.position, tripIntensity);
       }
 
-      // Act IV: CRIMSON-1 Ace head-on Vulcan tracer stream
+      // Act IV: CRIMSON-1 Ace head-on Vulcan tracer stream + incoming seeker missiles ahead of Cobra
       if (t >= 52.2 && t <= 56.0 && this.ace.alive) {
         this.gunTimer += rawDt;
         if (this.gunTimer > 0.105) {
           this.gunTimer = 0;
           this._aim.subVectors(this.hero.group.position, this.ace.group.position);
-          this._aim.x += 13;
-          this._aim.y += 5;
+          this._aim.x += 11;
+          this._aim.y += 4;
           this.vfx.fireVulcanBurst(this.ace, this._aim, 2);
         }
       }
+      if (t >= 53.8 && !this.triggeredEvents.has('enemy_missile_ace1')) {
+        this.triggeredEvents.add('enemy_missile_ace1');
+        this.launchEnemySeekerMissile(2, 'em_ace1', this.ace, 235, -1, tripIntensity);
+      }
+      if (t >= 54.6 && !this.triggeredEvents.has('enemy_missile_ace2')) {
+        this.triggeredEvents.add('enemy_missile_ace2');
+        this.launchEnemySeekerMissile(3, 'em_ace2', this.ace, 245, 1, tripIntensity);
+      }
 
-      // Inverted Pugachev's Cobra sonic boom + golden decoy flare blossom
+      // Inverted Pugachev's Cobra sonic boom + golden decoy flare blossom + seeker evasion
       if (t >= 56.8 && !this.triggeredEvents.has('cobra_boom')) {
         this.triggeredEvents.add('cobra_boom');
         this.vfx.popDecoyFlares(this.hero, 18);
+        this.decoyIncomingMissiles();
         this.callbacks.onSfx('sfx_flyby', 0.92, 0);
         this.callbacks.onSfx('sfx_flares', 0.9, 0);
         this.cameraShake = Math.max(this.cameraShake, 0.88);
@@ -1077,6 +1438,26 @@ export class DogfightChoreography {
         this.env.triggerOceanShockwave(this.hero.group.position, 0.75);
         this.cameraShake = Math.max(this.cameraShake, 0.72);
       }
+
+      // Act V: Supersonic vertical climb Mach-1 vapour cone + double-boom shockwave
+      if (t >= 81.5 && !this.triggeredEvents.has('mach_cone_2')) {
+        this.triggeredEvents.add('mach_cone_2');
+        this._launchDir.set(0, 0, -1).applyQuaternion(this.hero.group.quaternion);
+        this.vfx.triggerMachCone(this.hero.group.position, this._launchDir, 1.45);
+        this.emitMachBoom(0, 1.0);
+        this.cameraShake = Math.max(this.cameraShake, 0.85);
+      }
+    }
+
+    // Update incoming missile threat, hit-confirm decay, and kinetic audio layers
+    if (isPlaying) {
+      this.updateIncomingThreat(t, Math.min(rawDt, 0.05));
+      this.hitConfirmFlash = Math.max(0, this.hitConfirmFlash - rawDt * 4.2);
+      this.driveAudioTelemetry(this.incomingThreat, this.hero.speed, this.hero.gForce);
+    } else {
+      this.incomingThreat = 0;
+      this.incomingMissilePos = null;
+      this.driveAudioTelemetry(0, 0, 1);
     }
 
     // ------------------------------------------------------------------
@@ -1103,6 +1484,7 @@ export class DogfightChoreography {
     // ------------------------------------------------------------------
     this.cameraShake = Math.max(0, this.cameraShake - rawDt * 1.45);
     this.updateCameraInternal(rawDt, realTime, camera, camMode, false, isPlaying, false);
+    this.updateBanditLod(camera);
 
     this._updateResult.tripIntensity = tripIntensity;
     return this._updateResult;
@@ -1117,6 +1499,7 @@ export class DogfightChoreography {
   ): void {
     const isPreLaunchIdle = !this.hasLaunchedOrReset && !this.lastIsPlaying && mode === 'cinematic';
     this.updateCameraInternal(dt, realTime, camera, mode, forceSnap, this.lastIsPlaying, isPreLaunchIdle);
+    this.updateBanditLod(camera);
   }
 
   private updateCameraInternal(
@@ -1142,6 +1525,7 @@ export class DogfightChoreography {
     ctx.cameraShake = this.cameraShake;
     ctx.speedIntensity = this.speedIntensity;
     ctx.shockImpact = this.vfx.shockImpact;
+    ctx.heroAoA = this.heroAoA;
 
     this.director.update(ctx, camera);
     this.activeCameraTag = this.director.activeCameraTag;
