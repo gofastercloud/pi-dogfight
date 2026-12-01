@@ -392,8 +392,12 @@ export class FighterHUD {
     ctx.fillText(DEGREE_LABELS[headIdx], cx, tapeY + 20);
 
     // Flashing MISSILE INBOUND RWR warning banner when incomingThreat > 0
+    // Positioned cleanly below the .act-banner zone (9vh desktop / 6vh mobile)
     if (incomingThreat > 0) {
-      this.renderMissileWarningBanner(ctx, cx, tapeY + 36, time, incomingThreat, isCompact);
+      const warnTopY = isCompact
+        ? Math.max(tapeY + 70, h * 0.175)
+        : Math.max(tapeY + 68, h * 0.185);
+      this.renderMissileWarningBanner(ctx, cx, warnTopY, time, incomingThreat, isCompact);
     }
 
     // ------------------------------------------------------------------
@@ -893,7 +897,7 @@ export class FighterHUD {
     const sx = leftX;
     const sy = useTopLeft
       ? Math.max(50, h * 0.078)
-      : Math.min(h * 0.5 - 118, Math.max(tapeY + 68, 160));
+      : Math.min(h * 0.5 - 118, Math.max(tapeY + 104, 178));
 
     const kills = Math.max(0, Math.floor(pilotHud.kills));
     if (kills !== this.lastPilotKills) {
