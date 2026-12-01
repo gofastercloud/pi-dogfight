@@ -371,6 +371,60 @@ function createInstancedGlowBillboardGeometry(
   return geo;
 }
 
+function mergeIndexedGeometries(geos: THREE.BufferGeometry[]): THREE.BufferGeometry {
+  let totalVerts = 0;
+  let totalIndices = 0;
+  for (let i = 0; i < geos.length; i++) {
+    const g = geos[i];
+    totalVerts += g.attributes.position.count;
+    totalIndices += g.index ? g.index.count : g.attributes.position.count;
+  }
+
+  const positions = new Float32Array(totalVerts * 3);
+  const normals = new Float32Array(totalVerts * 3);
+  const uvs = new Float32Array(totalVerts * 2);
+  const indices = new Uint16Array(totalIndices);
+
+  let vertOffset = 0;
+  let indexOffset = 0;
+  for (let i = 0; i < geos.length; i++) {
+    const g = geos[i];
+    const posAttr = g.attributes.position as THREE.BufferAttribute;
+    const normAttr = g.attributes.normal as THREE.BufferAttribute;
+    const uvAttr = g.attributes.uv as THREE.BufferAttribute | undefined;
+    const vCount = posAttr.count;
+
+    positions.set(posAttr.array as Float32Array, vertOffset * 3);
+    normals.set(normAttr.array as Float32Array, vertOffset * 3);
+    if (uvAttr) {
+      uvs.set(uvAttr.array as Float32Array, vertOffset * 2);
+    }
+
+    if (g.index) {
+      const srcIdx = g.index.array;
+      for (let k = 0; k < srcIdx.length; k++) {
+        indices[indexOffset + k] = srcIdx[k] + vertOffset;
+      }
+      indexOffset += srcIdx.length;
+    } else {
+      for (let k = 0; k < vCount; k++) {
+        indices[indexOffset + k] = vertOffset + k;
+      }
+      indexOffset += vCount;
+    }
+
+    vertOffset += vCount;
+    g.dispose();
+  }
+
+  const merged = new THREE.BufferGeometry();
+  merged.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+  merged.setAttribute('normal', new THREE.BufferAttribute(normals, 3));
+  merged.setAttribute('uv', new THREE.BufferAttribute(uvs, 2));
+  merged.setIndex(new THREE.BufferAttribute(indices, 1));
+  return merged;
+}
+
 interface ExplosionSlot {
   active: boolean;
   group: THREE.Group;
@@ -416,7 +470,6 @@ export interface GuidedMissile {
 interface MissileSlot {
   active: boolean;
   missile: GuidedMissile;
-  glowMat: THREE.SpriteMaterial;
   ribbon: VolumetricRibbon | null;
   exhaustAccum: number;
   hueOffset: number;
@@ -424,10 +477,23 @@ interface MissileSlot {
 
 interface MuzzleRingSlot {
   active: boolean;
-  mesh: THREE.Mesh;
-  mat: THREE.MeshBasicMaterial;
+  pos: THREE.Vector3;
+  quat: THREE.Quaternion;
   age: number;
   life: number;
+}
+
+interface MachConeSlot {
+  active: boolean;
+  group: THREE.Group;
+  vel: THREE.Vector3;
+  outerCone: THREE.Mesh;
+  outerConeMat: THREE.ShaderMaterial;
+  innerCone: THREE.Mesh;
+  innerConeMat: THREE.ShaderMaterial;
+  age: number;
+  duration: number;
+  peakIntensity: number;
 }
 
 interface FlareSlot {
@@ -461,6 +527,7 @@ const MAX_MISSILES = 24;
 const MAX_TRACERS = 160;
 const MAX_MUZZLE_RINGS = 16;
 const MAX_FLARES = 48;
+const MAX_MACH_CONES = 6;
 
 export class BayhemVFX {
   public readonly group = new THREE.Group();
@@ -487,10 +554,14 @@ export class BayhemVFX {
   private readonly explosionCoreMesh: THREE.Mesh;
   private explosionCoresDirty = false;
 
+  // Instanced guided missiles (1 airframe draw + 1 exhaust glow draw = 2 draws for all 24 missiles)
   private readonly missilePool: MissileSlot[] = [];
+  private readonly missileBodyInst: THREE.InstancedMesh;
+  private readonly missileGlowInst: THREE.InstancedMesh;
   private missileCursor = 0;
+  private missilesDirty = false;
 
-  // Instanced 20mm Vulcan tracers + expanding muzzle flash rings
+  // Instanced 20mm Vulcan tracers + instanced expanding muzzle flash rings (1 draw for all 16 rings)
   private readonly tracerInst: THREE.InstancedMesh;
   private readonly tracerPos = new Float32Array(MAX_TRACERS * 3);
   private readonly tracerVel = new Float32Array(MAX_TRACERS * 3);
@@ -499,8 +570,14 @@ export class BayhemVFX {
   private readonly tracerVariant = new Uint8Array(MAX_TRACERS);
   private tracerCursor = 0;
   private tracersDirty = false;
+  private readonly muzzleRingInst: THREE.InstancedMesh;
   private readonly muzzleRings: MuzzleRingSlot[] = [];
   private muzzleRingCursor = 0;
+  private muzzleRingsDirty = false;
+
+  // Pre-allocated transient Prandtl-Glauert Mach shock cone pool (triggered on demand)
+  private readonly machConePool: MachConeSlot[] = [];
+  private machConeCursor = 0;
 
   // Pooled decoy flares + consolidated instanced flare billboard mesh
   private readonly flarePool: FlareSlot[] = [];
@@ -545,12 +622,19 @@ export class BayhemVFX {
   private readonly _tracerLook = new THREE.Vector3();
   private readonly _ringLook = new THREE.Vector3();
   private readonly _vaporWorld = new THREE.Vector3();
+  private readonly _impactNormal = new THREE.Vector3();
+  private readonly _machDir = new THREE.Vector3();
+  private readonly _machLook = new THREE.Vector3();
   private readonly _tmpColor = new THREE.Color();
   private readonly _tracerGold = new THREE.Color(2.6, 2.0, 0.72);
   private readonly _tracerAmber = new THREE.Color(2.5, 0.95, 0.28);
   private readonly _coreStandardColor = new THREE.Color(0xffe8bb);
   private readonly _coreSupernovaColor = new THREE.Color(0xffbbff);
   private readonly _flareColor = new THREE.Color(0xfff2be);
+  private readonly _missileStdGlowColor = new THREE.Color(0xffb24c);
+  private readonly _missilePrismGlowColor = new THREE.Color(0xff66f2);
+  private readonly _muzzleRingColor = new THREE.Color(0xffd578);
+  private readonly _muzzleRingScratchColor = new THREE.Color();
 
   constructor(scene: THREE.Scene) {
     this.group.name = 'BayhemVFX';
@@ -690,46 +774,58 @@ export class BayhemVFX {
       });
     }
 
-    // Pre-allocate guided missile pool (reusable fuselage + exhaust glow)
+    // Pre-allocate instanced guided missile pool (merged fuselage + fins = 1 draw, exhaust glow = 1 draw)
     const missileBodyGeo = new THREE.CylinderGeometry(0.14, 0.17, 3.8, 8);
     missileBodyGeo.rotateX(Math.PI / 2);
-    const missileFinGeo = new THREE.BoxGeometry(0.92, 0.05, 0.65);
+    const missileFinHGeo = new THREE.BoxGeometry(0.92, 0.05, 0.65);
+    missileFinHGeo.translate(0, 0, -1.35);
+    const missileFinVGeo = new THREE.BoxGeometry(0.92, 0.05, 0.65);
+    missileFinVGeo.rotateZ(Math.PI / 2);
+    missileFinVGeo.translate(0, 0, -1.35);
+    const mergedMissileGeo = mergeIndexedGeometries([
+      missileBodyGeo,
+      missileFinHGeo,
+      missileFinVGeo,
+    ]);
     const missileBodyMat = new THREE.MeshStandardMaterial({
       color: 0xeef3fa,
       metalness: 0.68,
       roughness: 0.28,
     });
+    this.missileBodyInst = new THREE.InstancedMesh(mergedMissileGeo, missileBodyMat, MAX_MISSILES);
+    this.missileBodyInst.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+    this.missileBodyInst.frustumCulled = false;
+    this.missileBodyInst.count = 0;
+    this.missileBodyInst.visible = false;
+    this.group.add(this.missileBodyInst);
+
+    const missileGlowGeo = new THREE.PlaneGeometry(1, 1);
+    const missileGlowMat = new THREE.MeshBasicMaterial({
+      map: this.glowTex,
+      color: 0xffffff,
+      transparent: true,
+      opacity: 1.0,
+      side: THREE.DoubleSide,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+    });
+    this.missileGlowInst = new THREE.InstancedMesh(missileGlowGeo, missileGlowMat, MAX_MISSILES);
+    this.missileGlowInst.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+    this.missileGlowInst.setColorAt(0, this._missileStdGlowColor);
+    this.missileGlowInst.instanceColor!.setUsage(THREE.DynamicDrawUsage);
+    this.missileGlowInst.frustumCulled = false;
+    this.missileGlowInst.count = 0;
+    this.missileGlowInst.visible = false;
+    this.missileGlowInst.renderOrder = 23;
+    this.group.add(this.missileGlowInst);
+
     const dummyRibbonMat = new THREE.ShaderMaterial();
     const dummyRibbonMesh = new THREE.Mesh();
 
     for (let i = 0; i < MAX_MISSILES; i++) {
+      // Lightweight non-rendered proxy group preserved for GuidedMissile API compatibility
       const mGroup = new THREE.Group();
       mGroup.visible = false;
-
-      const body = new THREE.Mesh(missileBodyGeo, missileBodyMat);
-      mGroup.add(body);
-
-      const finH = new THREE.Mesh(missileFinGeo, missileBodyMat);
-      finH.position.set(0, 0, -1.35);
-      mGroup.add(finH);
-
-      const finV = new THREE.Mesh(missileFinGeo, missileBodyMat);
-      finV.position.set(0, 0, -1.35);
-      finV.rotation.z = Math.PI / 2;
-      mGroup.add(finV);
-
-      const glowMat = new THREE.SpriteMaterial({
-        map: this.glowTex,
-        color: 0xffaa44,
-        blending: THREE.AdditiveBlending,
-        depthWrite: false,
-      });
-      const glow = new THREE.Sprite(glowMat);
-      glow.position.set(0, 0, -2.15);
-      glow.scale.setScalar(6.2);
-      mGroup.add(glow);
-
-      this.group.add(mGroup);
 
       const missile: GuidedMissile = {
         id: '',
@@ -752,7 +848,6 @@ export class BayhemVFX {
       this.missilePool.push({
         active: false,
         missile,
-        glowMat,
         ribbon: null,
         exhaustAccum: 0,
         hueOffset: 0,
@@ -776,20 +871,88 @@ export class BayhemVFX {
     this.tracerInst.visible = false;
     this.group.add(this.tracerInst);
 
-    // Pre-allocate expanding Vulcan muzzle flash rings
+    // Pre-allocate instanced expanding Vulcan muzzle flash rings (1 draw call for all 16 rings)
+    const muzzleRingMat = new THREE.MeshBasicMaterial({
+      color: 0xffffff,
+      transparent: true,
+      opacity: 1.0,
+      side: THREE.DoubleSide,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+    });
+    this.muzzleRingInst = new THREE.InstancedMesh(this.muzzleRingGeo, muzzleRingMat, MAX_MUZZLE_RINGS);
+    this.muzzleRingInst.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+    this.muzzleRingInst.setColorAt(0, this._muzzleRingColor);
+    this.muzzleRingInst.instanceColor!.setUsage(THREE.DynamicDrawUsage);
+    this.muzzleRingInst.frustumCulled = false;
+    this.muzzleRingInst.count = 0;
+    this.muzzleRingInst.visible = false;
+    this.group.add(this.muzzleRingInst);
+
     for (let i = 0; i < MAX_MUZZLE_RINGS; i++) {
-      const mat = new THREE.MeshBasicMaterial({
-        color: 0xffd578,
-        transparent: true,
-        opacity: 0,
-        side: THREE.DoubleSide,
-        blending: THREE.AdditiveBlending,
-        depthWrite: false,
+      this.muzzleRings.push({
+        active: false,
+        pos: new THREE.Vector3(),
+        quat: new THREE.Quaternion(),
+        age: 0,
+        life: 0.09,
       });
-      const mesh = new THREE.Mesh(this.muzzleRingGeo, mat);
-      mesh.visible = false;
-      this.group.add(mesh);
-      this.muzzleRings.push({ active: false, mesh, mat, age: 0, life: 0.09 });
+    }
+
+    // Pre-allocate transient Prandtl-Glauert Mach shock cone pool (compiled upfront; zero mid-flight compiles)
+    for (let i = 0; i < MAX_MACH_CONES; i++) {
+      const mGroup = new THREE.Group();
+      mGroup.visible = false;
+
+      const outerMat = new THREE.ShaderMaterial({
+        vertexShader: PRANDTL_GLAUERT_VERT,
+        fragmentShader: PRANDTL_GLAUERT_FRAG,
+        transparent: true,
+        depthWrite: false,
+        blending: THREE.AdditiveBlending,
+        side: THREE.DoubleSide,
+        uniforms: {
+          uIntensity: { value: 0 },
+          uTime: { value: 0 },
+          uTrip: { value: 0 },
+          uShellIndex: { value: 0.0 },
+        },
+      });
+      const outerCone = new THREE.Mesh(this.outerConeGeo, outerMat);
+      outerCone.position.set(0, 0.1, 1.85);
+      mGroup.add(outerCone);
+
+      const innerMat = new THREE.ShaderMaterial({
+        vertexShader: PRANDTL_GLAUERT_VERT,
+        fragmentShader: PRANDTL_GLAUERT_FRAG,
+        transparent: true,
+        depthWrite: false,
+        blending: THREE.AdditiveBlending,
+        side: THREE.DoubleSide,
+        uniforms: {
+          uIntensity: { value: 0 },
+          uTime: { value: 0 },
+          uTrip: { value: 0 },
+          uShellIndex: { value: 1.0 },
+        },
+      });
+      const innerCone = new THREE.Mesh(this.innerConeGeo, innerMat);
+      innerCone.position.set(0, 0.1, 3.05);
+      mGroup.add(innerCone);
+
+      this.group.add(mGroup);
+      this.machConePool.push({
+        active: false,
+        group: mGroup,
+        vel: new THREE.Vector3(),
+        outerCone,
+        outerConeMat: outerMat,
+        innerCone,
+        innerConeMat: innerMat,
+        age: 0,
+        duration: 0.65,
+        peakIntensity: 1.0,
+      });
     }
 
     // Pre-allocated instanced mesh for decoy flare sprites (1 draw call max)
@@ -967,6 +1130,11 @@ export class BayhemVFX {
       slot.ribbon = null;
     }
     this.activeMissiles.length = 0;
+    this.missileBodyInst.count = 0;
+    this.missileBodyInst.visible = false;
+    this.missileGlowInst.count = 0;
+    this.missileGlowInst.visible = false;
+    this.missilesDirty = false;
 
     this.tracerLife.fill(0);
     this.tracerInst.count = 0;
@@ -975,7 +1143,14 @@ export class BayhemVFX {
 
     for (let i = 0; i < this.muzzleRings.length; i++) {
       this.muzzleRings[i].active = false;
-      this.muzzleRings[i].mesh.visible = false;
+    }
+    this.muzzleRingInst.count = 0;
+    this.muzzleRingInst.visible = false;
+    this.muzzleRingsDirty = false;
+
+    for (let i = 0; i < this.machConePool.length; i++) {
+      this.machConePool[i].active = false;
+      this.machConePool[i].group.visible = false;
     }
 
     for (let i = 0; i < this.flarePool.length; i++) {
@@ -1203,6 +1378,257 @@ export class BayhemVFX {
 
     this.explosionFlash = Math.min(1.5, this.explosionFlash + (supernova ? 1.45 : 0.8));
     this.shockImpact = Math.min(1.4, this.shockImpact + (supernova ? 1.25 : 0.62));
+
+    if (origin.y < 2.0) {
+      this.spawnOceanSplash(origin, Math.max(1.0, scale / 24));
+    }
+  }
+
+  /**
+   * Metallic ricochet spark burst + small scorched hull smoke puff along impact surface normal.
+   */
+  public spawnImpactSparks(pos: THREE.Vector3, normal: THREE.Vector3): void {
+    this._impactNormal.copy(normal);
+    if (this._impactNormal.lengthSq() < 1e-6) {
+      this._impactNormal.set(0, 1, 0);
+    } else {
+      this._impactNormal.normalize();
+    }
+
+    const px = pos.x;
+    const py = pos.y;
+    const pz = pos.z;
+    const nx = this._impactNormal.x;
+    const ny = this._impactNormal.y;
+    const nz = this._impactNormal.z;
+
+    const sparkCount = 32;
+    for (let i = 0; i < sparkCount; i++) {
+      let dx = nx * (0.45 + Math.random() * 0.9) + (Math.random() - 0.5) * 1.35;
+      let dy = ny * (0.45 + Math.random() * 0.9) + (Math.random() - 0.5) * 1.35;
+      let dz = nz * (0.45 + Math.random() * 0.9) + (Math.random() - 0.5) * 1.35;
+      const invLen = 1 / (Math.hypot(dx, dy, dz) || 1);
+      dx *= invLen;
+      dy *= invLen;
+      dz *= invLen;
+      const spd = 85 + Math.random() * 195;
+
+      this._tmpColor.setHSL(0.055 + Math.random() * 0.085, 1.0, 0.66 + Math.random() * 0.30);
+      this.particles.emitSpark(
+        px + nx * 0.25,
+        py + ny * 0.25,
+        pz + nz * 0.25,
+        dx * spd,
+        dy * spd,
+        dz * spd,
+        0.72 + Math.random() * 0.55,
+        0.22 + Math.random() * 0.36,
+        this._tmpColor.r,
+        this._tmpColor.g,
+        this._tmpColor.b,
+        1.55,
+        1.35,
+        32.0,
+      );
+    }
+
+    // Small hot hull-scorch smoke puffs expanding off the hit point
+    for (let i = 0; i < 3; i++) {
+      const drift = 12 + Math.random() * 18;
+      this.particles.emitPuff(
+        px + nx * (0.4 + i * 0.35),
+        py + ny * (0.4 + i * 0.35),
+        pz + nz * (0.4 + i * 0.35),
+        nx * drift + (Math.random() - 0.5) * 10,
+        ny * drift + 4 + (Math.random() - 0.5) * 10,
+        nz * drift + (Math.random() - 0.5) * 10,
+        1.4 + Math.random() * 0.6,
+        5.5 + Math.random() * 3.2,
+        0.55 + Math.random() * 0.35,
+        0.65,
+        0.0,
+        0.18,
+        0.17,
+        0.19,
+        0.55,
+        2.1,
+        5.5,
+        (Math.random() - 0.5) * 2.2,
+        0,
+      );
+    }
+  }
+
+  /**
+   * High-velocity white-water spray column + radial foam crown when debris or explosions hit y < 2.0.
+   */
+  public spawnOceanSplash(pos: THREE.Vector3, scale = 1.0): void {
+    const s = Math.max(0.25, Math.min(scale, 6.0));
+    const px = pos.x;
+    const py = Math.max(0.2, Math.min(pos.y, 2.0));
+    const pz = pos.z;
+
+    // Towering central white-water plume column
+    const plumeCount = Math.round(24 + 14 * Math.min(s, 2.5));
+    for (let i = 0; i < plumeCount; i++) {
+      const angle = Math.random() * Math.PI * 2;
+      const rad = Math.random() * 3.2 * s;
+      const radialSpd = (3 + Math.random() * 16) * s;
+      const vy = (48 + Math.random() * 82) * s;
+      this.particles.emitPuff(
+        px + Math.cos(angle) * rad,
+        py + Math.random() * 1.6 * s,
+        pz + Math.sin(angle) * rad,
+        Math.cos(angle) * radialSpd,
+        vy,
+        Math.sin(angle) * radialSpd,
+        (2.2 + Math.random() * 1.4) * s,
+        (9.0 + Math.random() * 7.5) * s,
+        1.15 + Math.random() * 0.95,
+        0.0,
+        0.0,
+        0.90,
+        0.96,
+        1.0,
+        0.62,
+        1.45,
+        -22.0,
+        (Math.random() - 0.5) * 1.8,
+        0,
+      );
+    }
+
+    // Radial sea-foam crown bursting outward along the ocean surface
+    const crownCount = 14;
+    for (let i = 0; i < crownCount; i++) {
+      const angle = (i / crownCount) * Math.PI * 2 + (Math.random() - 0.5) * 0.25;
+      const radialSpd = (28 + Math.random() * 44) * s;
+      this.particles.emitPuff(
+        px + Math.cos(angle) * 2.4 * s,
+        py + 0.4,
+        pz + Math.sin(angle) * 2.4 * s,
+        Math.cos(angle) * radialSpd,
+        (12 + Math.random() * 20) * s,
+        Math.sin(angle) * radialSpd,
+        2.8 * s,
+        11.5 * s,
+        0.85 + Math.random() * 0.55,
+        0.0,
+        0.0,
+        0.92,
+        0.97,
+        1.0,
+        0.55,
+        2.2,
+        -8.0,
+        (Math.random() - 0.5) * 1.6,
+        0,
+      );
+    }
+
+    // Ballistic white-cyan spray droplets arcing upward and falling back into the sea
+    const dropletCount = Math.round(32 + 20 * Math.min(s, 2.5));
+    for (let i = 0; i < dropletCount; i++) {
+      const angle = Math.random() * Math.PI * 2;
+      const radialSpd = (12 + Math.random() * 42) * s;
+      const vy = (65 + Math.random() * 115) * s;
+      this.particles.emitSpark(
+        px + Math.cos(angle) * 1.8 * s,
+        py + 0.5,
+        pz + Math.sin(angle) * 1.8 * s,
+        Math.cos(angle) * radialSpd,
+        vy,
+        Math.sin(angle) * radialSpd,
+        (0.75 + Math.random() * 0.55) * Math.min(s, 2.2),
+        0.65 + Math.random() * 0.65,
+        0.88,
+        0.96,
+        1.0,
+        0.95,
+        0.75,
+        54.0,
+      );
+    }
+  }
+
+  /**
+   * Triggers a refractive/condensation Prandtl-Glauert supersonic shock cone at `pos`
+   * oriented along flight direction `dir` with the requested `intensity`.
+   */
+  public triggerMachCone(pos: THREE.Vector3, dir: THREE.Vector3, intensity = 1.0): void {
+    let slot: MachConeSlot | null = null;
+    for (let i = 0; i < this.machConePool.length; i++) {
+      const idx = (this.machConeCursor + i) % this.machConePool.length;
+      if (!this.machConePool[idx].active) {
+        slot = this.machConePool[idx];
+        this.machConeCursor = (idx + 1) % this.machConePool.length;
+        break;
+      }
+    }
+    if (!slot) {
+      slot = this.machConePool[this.machConeCursor];
+      this.machConeCursor = (this.machConeCursor + 1) % this.machConePool.length;
+    }
+
+    this._machDir.copy(dir);
+    if (this._machDir.lengthSq() < 1e-6) {
+      this._machDir.set(0, 0, -1);
+    } else {
+      this._machDir.normalize();
+    }
+
+    const clampedIntensity = Math.max(0.05, Math.min(intensity, 2.0));
+    slot.active = true;
+    slot.age = 0;
+    slot.duration = 0.45 + 0.30 * Math.min(clampedIntensity, 1.0);
+    slot.peakIntensity = clampedIntensity;
+    slot.vel.copy(this._machDir).multiplyScalar(32);
+
+    // Cone geometry apex points along -Z, so lookAt(pos - dir) aligns -Z along +dir
+    slot.group.position.copy(pos);
+    this._machLook.set(
+      pos.x - this._machDir.x,
+      pos.y - this._machDir.y,
+      pos.z - this._machDir.z,
+    );
+    slot.group.lookAt(this._machLook);
+    const baseScale = 0.85 * (0.9 + clampedIntensity * 0.25);
+    slot.group.scale.setScalar(baseScale);
+    slot.group.visible = true;
+
+    slot.outerConeMat.uniforms.uIntensity.value = clampedIntensity * 0.4;
+    slot.innerConeMat.uniforms.uIntensity.value = clampedIntensity * 0.4;
+
+    // Shed a crisp ring of supersonic condensation micro-puffs around the shock collar
+    for (let i = 0; i < 10; i++) {
+      const angle = (i / 10) * Math.PI * 2;
+      const rad = 3.2 + Math.random() * 1.8;
+      this._vaporWorld
+        .set(Math.cos(angle) * rad, Math.sin(angle) * rad, 2.2)
+        .applyQuaternion(slot.group.quaternion)
+        .add(pos);
+      this.particles.emitPuff(
+        this._vaporWorld.x,
+        this._vaporWorld.y,
+        this._vaporWorld.z,
+        this._machDir.x * 18 + (Math.random() - 0.5) * 14,
+        this._machDir.y * 18 + (Math.random() - 0.5) * 14,
+        this._machDir.z * 18 + (Math.random() - 0.5) * 14,
+        1.6,
+        6.2,
+        0.38 + Math.random() * 0.22,
+        0.0,
+        0.0,
+        0.95,
+        0.98,
+        1.0,
+        0.38 * Math.min(clampedIntensity, 1.2),
+        2.6,
+        1.5,
+        (Math.random() - 0.5) * 2.0,
+        2,
+      );
+    }
   }
 
   private emitExplosionStage2Fireball(slot: ExplosionSlot): void {
@@ -1361,18 +1787,18 @@ export class BayhemVFX {
     const my = this._muzzleWorld.y;
     const mz = this._muzzleWorld.z;
 
-    // 1. Expanding blazing muzzle flash ring aligned to gun barrel
+    // 1. Expanding blazing muzzle flash ring aligned to gun barrel (instanced)
     const ringSlot = this.muzzleRings[this.muzzleRingCursor];
     this.muzzleRingCursor = (this.muzzleRingCursor + 1) % MAX_MUZZLE_RINGS;
     ringSlot.active = true;
     ringSlot.age = 0;
     ringSlot.life = 0.095;
-    ringSlot.mesh.visible = true;
-    ringSlot.mesh.position.set(mx, my, mz);
+    ringSlot.pos.set(mx, my, mz);
+    this.dummy.position.set(mx, my, mz);
     this._ringLook.set(mx + this._baseDir.x, my + this._baseDir.y, mz + this._baseDir.z);
-    ringSlot.mesh.lookAt(this._ringLook);
-    ringSlot.mesh.scale.setScalar(0.55);
-    ringSlot.mat.opacity = 0.95;
+    this.dummy.lookAt(this._ringLook);
+    ringSlot.quat.copy(this.dummy.quaternion);
+    this.muzzleRingsDirty = true;
 
     // 2. Pooled instanced 20mm Vulcan tracer bolts (zero heap allocations)
     for (let i = 0; i < count; i++) {
@@ -1481,7 +1907,7 @@ export class BayhemVFX {
     slot.ribbon = ribbon;
     slot.exhaustAccum = 0;
     slot.hueOffset = hueOffset;
-    slot.glowMat.color.setHex(prism ? 0xff66f2 : 0xffb24c);
+    this.missilesDirty = true;
 
     const m = slot.missile;
     m.id = id;
@@ -1729,7 +2155,8 @@ export class BayhemVFX {
 
     this.particles.setCoreFlash(flashX, flashY, flashZ, flashR, flashG, flashB, bestFlashIntensity);
 
-    // 2. Update guided Sidewinder / Macross missiles & curving volumetric prism ribbons
+    // 2. Update guided Sidewinder / Macross missiles (2 instanced draws) & curving volumetric prism ribbons
+    let liveMissiles = 0;
     for (let i = 0; i < this.missilePool.length; i++) {
       const slot = this.missilePool[i];
       if (!slot.active) continue;
@@ -1766,6 +2193,9 @@ export class BayhemVFX {
         const activeIdx = this.activeMissiles.indexOf(m);
         if (activeIdx !== -1) this.activeMissiles.splice(activeIdx, 1);
         this._impactPos.copy(m.pos);
+        if (this._impactPos.y < 2.0) {
+          this.spawnOceanSplash(this._impactPos, 0.9);
+        }
         m.onImpact?.(this._impactPos);
         continue;
       }
@@ -1789,6 +2219,29 @@ export class BayhemVFX {
       m.mesh.position.copy(m.pos);
       this._missileLook.copy(m.pos).add(this._curDir);
       m.mesh.lookAt(this._missileLook);
+
+      // Write instanced missile airframe transform (body + fins merged)
+      this.dummy.position.copy(m.pos);
+      this.dummy.lookAt(this._missileLook);
+      this.dummy.scale.set(1, 1, 1);
+      this.dummy.updateMatrix();
+      this.missileBodyInst.setMatrixAt(liveMissiles, this.dummy.matrix);
+
+      // Write instanced camera-facing exhaust glow billboard transform + tint
+      this.dummy.position.set(
+        m.pos.x - this._curDir.x * 2.15,
+        m.pos.y - this._curDir.y * 2.15,
+        m.pos.z - this._curDir.z * 2.15,
+      );
+      this.dummy.quaternion.copy(camera.quaternion);
+      this.dummy.scale.setScalar(6.2);
+      this.dummy.updateMatrix();
+      this.missileGlowInst.setMatrixAt(liveMissiles, this.dummy.matrix);
+      this.missileGlowInst.setColorAt(
+        liveMissiles,
+        m.prism ? this._missilePrismGlowColor : this._missileStdGlowColor,
+      );
+      liveMissiles++;
 
       if (slot.ribbon) {
         if (safeDt > 0) {
@@ -1853,6 +2306,27 @@ export class BayhemVFX {
       }
     }
 
+    this.missileBodyInst.count = liveMissiles;
+    this.missileBodyInst.visible = liveMissiles > 0;
+    this.missileGlowInst.count = liveMissiles;
+    this.missileGlowInst.visible = liveMissiles > 0;
+    if (liveMissiles > 0 && (safeDt > 0 || this.missilesDirty)) {
+      this.missileBodyInst.instanceMatrix.clearUpdateRanges();
+      this.missileBodyInst.instanceMatrix.addUpdateRange(0, liveMissiles * 16);
+      this.missileBodyInst.instanceMatrix.needsUpdate = true;
+
+      this.missileGlowInst.instanceMatrix.clearUpdateRanges();
+      this.missileGlowInst.instanceMatrix.addUpdateRange(0, liveMissiles * 16);
+      this.missileGlowInst.instanceMatrix.needsUpdate = true;
+
+      if (this.missileGlowInst.instanceColor) {
+        this.missileGlowInst.instanceColor.clearUpdateRanges();
+        this.missileGlowInst.instanceColor.addUpdateRange(0, liveMissiles * 3);
+        this.missileGlowInst.instanceColor.needsUpdate = true;
+      }
+      this.missilesDirty = false;
+    }
+
     // 3. Update instanced 20mm Vulcan tracers & expanding muzzle flash rings
     let liveTracers = 0;
     for (let i = 0; i < MAX_TRACERS; i++) {
@@ -1904,6 +2378,7 @@ export class BayhemVFX {
       this.tracersDirty = false;
     }
 
+    let liveMuzzleRings = 0;
     for (let i = 0; i < this.muzzleRings.length; i++) {
       const r = this.muzzleRings[i];
       if (!r.active) continue;
@@ -1911,11 +2386,57 @@ export class BayhemVFX {
       const p = r.age / r.life;
       if (p >= 1) {
         r.active = false;
-        r.mesh.visible = false;
         continue;
       }
-      r.mesh.scale.setScalar(0.55 + p * 3.8);
-      r.mat.opacity = (1 - p) * 0.92;
+      this.dummy.position.copy(r.pos);
+      this.dummy.quaternion.copy(r.quat);
+      this.dummy.scale.setScalar(0.55 + p * 3.8);
+      this.dummy.updateMatrix();
+      this.muzzleRingInst.setMatrixAt(liveMuzzleRings, this.dummy.matrix);
+      const intensity = (1 - p) * 0.92;
+      this._muzzleRingScratchColor.copy(this._muzzleRingColor).multiplyScalar(intensity);
+      this.muzzleRingInst.setColorAt(liveMuzzleRings, this._muzzleRingScratchColor);
+      liveMuzzleRings++;
+    }
+    this.muzzleRingInst.count = liveMuzzleRings;
+    this.muzzleRingInst.visible = liveMuzzleRings > 0;
+    if (liveMuzzleRings > 0 && (safeDt > 0 || this.muzzleRingsDirty)) {
+      this.muzzleRingInst.instanceMatrix.clearUpdateRanges();
+      this.muzzleRingInst.instanceMatrix.addUpdateRange(0, liveMuzzleRings * 16);
+      this.muzzleRingInst.instanceMatrix.needsUpdate = true;
+      if (this.muzzleRingInst.instanceColor) {
+        this.muzzleRingInst.instanceColor.clearUpdateRanges();
+        this.muzzleRingInst.instanceColor.addUpdateRange(0, liveMuzzleRings * 3);
+        this.muzzleRingInst.instanceColor.needsUpdate = true;
+      }
+      this.muzzleRingsDirty = false;
+    }
+
+    // 3b. Update transient Prandtl-Glauert Mach shock cones
+    for (let i = 0; i < this.machConePool.length; i++) {
+      const mc = this.machConePool[i];
+      if (!mc.active) continue;
+      mc.age += safeDt;
+      const p = mc.age / mc.duration;
+      if (p >= 1) {
+        mc.active = false;
+        mc.group.visible = false;
+        continue;
+      }
+      if (safeDt > 0) {
+        mc.group.position.addScaledVector(mc.vel, safeDt);
+      }
+      const attack = Math.min(1, p / 0.15);
+      const decay = Math.pow(Math.max(0, 1 - p), 1.5);
+      const curIntensity = mc.peakIntensity * attack * decay;
+      const sScale = (0.85 + p * 0.65) * (0.9 + mc.peakIntensity * 0.25);
+      mc.group.scale.setScalar(sScale);
+      mc.outerConeMat.uniforms.uIntensity.value = curIntensity;
+      mc.outerConeMat.uniforms.uTime.value = time;
+      mc.outerConeMat.uniforms.uTrip.value = tripIntensity;
+      mc.innerConeMat.uniforms.uIntensity.value = curIntensity;
+      mc.innerConeMat.uniforms.uTime.value = time;
+      mc.innerConeMat.uniforms.uTrip.value = tripIntensity;
     }
 
     // 4. Update decoy countermeasure flares (consolidated instanced draw) + volumetric ribbons
