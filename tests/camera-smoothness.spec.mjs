@@ -198,7 +198,172 @@ for (const c of CASES) {
     )}   worst ratio ${ratio.toFixed(2)}`,
   );
 }
+
+function measureTarget(ctx) {
+  const probeDir = new CameraDirector();
+  const probeCam = new THREE.PerspectiveCamera(64, 16 / 9, 0.8, 50000);
+  probeDir.update({ ...ctx, forceSnap: true, isPlaying: false }, probeCam);
+  return probeCam.position.clone();
+}
+
+function checkHandoffStep(label, director, camera, ctx) {
+  const prevPos = camera.position.clone();
+  const targetPos = measureTarget(ctx);
+  director.update(ctx, camera);
+  const nextPos = camera.position.clone();
+
+  const step = nextPos.clone().sub(prevPos);
+  const toTarget = targetPos.clone().sub(prevPos);
+  const distBefore = toTarget.length();
+  const distAfter = targetPos.distanceTo(nextPos);
+  // Projection along unit direction toward the new target: must be positive (no backward kick),
+  // strictly closer without overshooting, and collinear (no lateral pull toward stale prevDesiredPos).
+  const forwardMove = distBefore > 1e-4 ? step.dot(toTarget) / distBefore : 0;
+  const lateralSq = Math.max(0, step.lengthSq() - forwardMove * forwardMove);
+  const lateral = Math.sqrt(lateralSq);
+  const ok = distBefore > 1 && forwardMove > 0 && distAfter < distBefore && lateral < 1e-3;
+  if (!ok) failed++;
+  console.log(
+    `  ${ok ? 'ok  ' : 'FAIL'} ${label.padEnd(28)} dist ${f(distBefore, 2)} ->${f(distAfter, 2)}   toward ${f(
+      forwardMove,
+      3,
+    )} m  lat ${lateral.toFixed(4)}`,
+  );
+}
+
+console.log('anchor handoff smoothness (no backward velocity-lead kick)');
+{
+  const director = new CameraDirector();
+  const camera = new THREE.PerspectiveCamera(64, 16 / 9, 0.8, 50000);
+  const hero = makeJet();
+  const bandits = [0, 1, 2, 3].map(() => makeJet());
+  const ace = makeJet();
+  poseJet(hero, 1.0);
+  bandits.forEach((b, k) => poseJet(b, 1.6, 80 + k * 40));
+  poseJet(ace, 1.8, -120);
+
+  const missileA = {
+    alive: true,
+    pos: hero.group.position.clone().add(new THREE.Vector3(60, 20, -180)),
+    vel: new THREE.Vector3(0, 0, -240),
+  };
+  // Place missileB so its desired camera offset sits just ahead of the mid-ease position,
+  // exposing any velocity-lead kick from the prior target on handoff or pooled reuse.
+  const missileB = {
+    alive: true,
+    pos: hero.group.position.clone().add(new THREE.Vector3(-40, 10, -80)),
+    vel: new THREE.Vector3(0, 0, -240),
+  };
+
+  const ctx = {
+    time: 45.0,
+    realTime: 1.0,
+    dt: 1 / 120,
+    mode: 'auto',
+    forceSnap: true,
+    isPlaying: false,
+    isPreLaunchIdle: false,
+    hero,
+    bandits,
+    ace,
+    featuredMissile: null,
+    supernovaFocus: new THREE.Vector3(4000, 1500, 0),
+    w2KillPos: new THREE.Vector3(4000, 1400, 2000),
+    cameraShake: 0,
+    speedIntensity: 0,
+    shockImpact: 0,
+  };
+
+  // Start snapped in Shot 8, then transition into Shot 9 (hard cut) and step once toward Shot 9
+  // hero framing, OR start in Shot 12 (63.4 -> 65.5) where desiredPos advances relative to hero.
+  // First test Shot 9: hero -> missile A -> hero -> missile B -> pooled jump > 60 m.
+  director.update(ctx, camera);
+  ctx.forceSnap = false;
+
+  // Hero -> Missile A handoff
+  ctx.featuredMissile = missileA;
+  checkHandoffStep('handoff: hero -> missile', director, camera, ctx);
+
+  // Missile A -> Hero handoff while camera is still mid-ease toward missile A
+  ctx.featuredMissile = null;
+  checkHandoffStep('handoff: missile -> hero', director, camera, ctx);
+
+  // Hero -> Missile B handoff while camera is mid-ease toward hero (note smoothPos is near hero,
+  // prevDesiredPos is at hero, so shift hero slightly or place missileB near smoothPos? Even better:
+  // after Missile A -> Hero, smoothPos is ~14m from hero toward missileA, while prevDesiredPos is hero;
+  // placing missileB 25m toward missileA puts targetPos on the far side of smoothPos from prevDesiredPos!)
+  missileB.pos.copy(hero.group.position).add(new THREE.Vector3(8, 8, -22));
+  ctx.featuredMissile = missileB;
+  checkHandoffStep('handoff: hero -> missile B', director, camera, ctx);
+
+  // Pooled missile reuse: jump missileB >60 m away, step once so prevDesiredPos != smoothPos,
+  // then jump >60 m across to the opposite side of smoothPos (reused slot) and verify no backward kick.
+  missileB.pos.add(new THREE.Vector3(80, 0, -120));
+  director.update(ctx, camera);
+  missileB.pos.add(new THREE.Vector3(-95, 0, 145));
+  checkHandoffStep('handoff: pooled jump >60m', director, camera, ctx);
+}
+
+console.log('ambient speed shake dial-back & explosion shake preservation');
+{
+  const hero = makeJet();
+  const bandits = [0, 1, 2, 3].map(() => makeJet());
+  const ace = makeJet();
+  poseJet(hero, 1.0);
+  bandits.forEach((b, k) => poseJet(b, 1.6, 80 + k * 40));
+  poseJet(ace, 1.8, -120);
+
+  const makeShakeCtx = (isPlaying, speedIntensity, cameraShake, realTime) => ({
+    time: 10,
+    realTime,
+    dt: 1 / 120,
+    mode: 'chase',
+    forceSnap: true,
+    isPlaying,
+    isPreLaunchIdle: false,
+    hero,
+    bandits,
+    ace,
+    featuredMissile: null,
+    supernovaFocus: new THREE.Vector3(4000, 1500, 0),
+    w2KillPos: new THREE.Vector3(4000, 1400, 2000),
+    cameraShake,
+    speedIntensity,
+    shockImpact: 0,
+  });
+
+  let maxAmbientAxis = 0;
+  let maxBlastAxis = 0;
+  const dir = new CameraDirector();
+  const cam = new THREE.PerspectiveCamera(64, 16 / 9, 0.8, 50000);
+  for (let i = 0; i < 60; i++) {
+    const rt = i * 0.037;
+    const baseSpeed = measureTarget(makeShakeCtx(false, 1, 0, rt));
+    dir.update(makeShakeCtx(true, 1, 0, rt), cam);
+    maxAmbientAxis = Math.max(
+      maxAmbientAxis,
+      Math.abs(cam.position.x - baseSpeed.x),
+      Math.abs(cam.position.y - baseSpeed.y),
+      Math.abs(cam.position.z - baseSpeed.z),
+    );
+    const baseZero = measureTarget(makeShakeCtx(false, 0, 0, rt));
+    dir.update(makeShakeCtx(true, 0, 1, rt), cam);
+    maxBlastAxis = Math.max(
+      maxBlastAxis,
+      Math.abs(cam.position.x - baseZero.x),
+      Math.abs(cam.position.y - baseZero.y),
+      Math.abs(cam.position.z - baseZero.z),
+    );
+  }
+  const ambientOk = maxAmbientAxis > 0.01 && maxAmbientAxis <= 0.041;
+  const blastOk = maxBlastAxis > 1.5 && maxBlastAxis <= 2.26;
+  if (!ambientOk) failed++;
+  if (!blastOk) failed++;
+  console.log(`  ${ambientOk ? 'ok  ' : 'FAIL'} ambient speed shake maxAxis=${maxAmbientAxis.toFixed(4)} (expect <= 0.04)`);
+  console.log(`  ${blastOk ? 'ok  ' : 'FAIL'} explosion shake maxAxis=${maxBlastAxis.toFixed(4)} (expect ~2.25)`);
+}
+
 if (failed && !REPORT_ONLY) {
-  console.error(`${failed} camera case(s) judder under uneven frame pacing (ratio > ${MAX_JITTER_RATIO}).`);
+  console.error(`${failed} camera smoothness check(s) failed.`);
   process.exit(1);
 }
