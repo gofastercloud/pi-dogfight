@@ -31,5 +31,5 @@ Frame pacing on the Mac is uneven enough to trigger (1). In Chrome at `?perf`, 2
 | auto: monolith reveal | 15× | 1.01× |
 | auto: cobra orbit | 18× | 1.01× |
 
-## Not changed (needs Dave's call)
-The camera shake has an always-on speed component, `speedIntensity × 0.13 m`, at 7–13 Hz during playback. That is about ±4–5 px of constant buzz on external views, separate from explosion shake. Under uneven frame pacing it can still read as jitter. It is a deliberate design choice, so it is left as is.
+## Not changed (updated: ambient speed shake dialled back)
+The camera shake previously had an always-on speed component of `speedIntensity × 0.13 m` at 7–13 Hz during playback (~±4–5 px of constant buzz on external views, separate from explosion shake). That ambient speed shake has now been dialled back from `0.13` to `0.04` (`speedIntensity × 0.04 m`, a subtle micro-buzz) while keeping explosion/shockwave shake (`cameraShake × 2.25 m`) unchanged.

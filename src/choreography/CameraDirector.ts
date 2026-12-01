@@ -513,7 +513,9 @@ export class CameraDirector {
     } else {
       // Carry the smoothed points rigidly with the anchor, then damp only the framing offset.
       // Skip the carry if the anchor changed (hero <-> missile) or teleported (pooled missile
-      // slot reused), so the camera eases across instead of jumping.
+      // slot reused), and reset prevDesired* so velocity lead does not kick the camera
+      // backwards on handoff frames.
+      let carried = false;
       if (anchor === this.lastAnchor) {
         this._anchorDelta.subVectors(anchor, this.lastAnchorPos);
         if (this._anchorDelta.lengthSq() < 60 * 60) {
@@ -521,7 +523,12 @@ export class CameraDirector {
           this.smoothLook.add(this._anchorDelta);
           this.prevDesiredPos.add(this._anchorDelta);
           this.prevDesiredLook.add(this._anchorDelta);
+          carried = true;
         }
+      }
+      if (!carried) {
+        this.prevDesiredPos.copy(desiredPos);
+        this.prevDesiredLook.copy(desiredLook);
       }
       this.dampTowardMovingTarget(this.smoothPos, this.prevDesiredPos, desiredPos, followRate, safeDt);
       this.dampTowardMovingTarget(this.smoothLook, this.prevDesiredLook, desiredLook, followRate, safeDt);
@@ -543,7 +550,7 @@ export class CameraDirector {
 
     // Apply kinetic Michael Bay camera shake only during active playback (rock-steady when paused)
     if (ctx.isPlaying && shakeScale > 0) {
-      const shakeMag = (ctx.cameraShake * 2.25 + ctx.speedIntensity * 0.13) * shakeScale;
+      const shakeMag = (ctx.cameraShake * 2.25 + ctx.speedIntensity * 0.04) * shakeScale;
       this._shakeVec.set(
         (Math.sin(realTime * 47.3) + Math.cos(realTime * 81.7)) * 0.5 * shakeMag,
         (Math.cos(realTime * 53.1) + Math.sin(realTime * 67.9)) * 0.5 * shakeMag,
