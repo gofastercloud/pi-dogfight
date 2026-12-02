@@ -1,14 +1,14 @@
 # Follow-camera judder: cause and fix (2026-12-01)
 
 ## Symptom
-On the external views (chase, cinematic, auto director shots) the camera jerked along the follow path even at a high frame rate.
+On the external views (chase, cinematic, and auto director shots) the camera jerked along the follow path even at a high frame rate.
 
 ## Cause
-1. **World-space damping of a fast target.** `CameraDirector` damped the camera's world position towards a target attached to a jet doing 86–180 m/s. An exponential follower trails a moving target by about v/k − v·dt/2, so the trailing distance changed with every frame-time wobble. Each dropped or late frame nudged the jet's position in frame by up to several metres. The look point had the same problem.
-2. **Coarse arc-length table.** `getPointAt()` used three.js's default 200-entry table over the 7.6 km hero path. That gives a speed step every ~0.44 s, with path acceleration spikes up to ~2,900 m/s². The jets surged along their path.
-3. **Smaller issues.** Up-vector and FOV smoothing were not frame-rate independent, damping had an 8 ms dt floor, and shot timing used the post-increment timeline time while the jets were posed at the pre-increment time.
+1. World-space damping of a fast target: `CameraDirector` damped the camera's world position towards a target attached to a jet doing 86 to 180 m/s. An exponential follower trails a moving target by about v/k − v·dt/2, so the trailing distance changed with every frame-time wobble. Each dropped or late frame nudged the jet's position in frame by up to several metres. The look point had the same problem.
+2. Coarse arc-length table: `getPointAt()` used three.js's default 200-entry table over the 7.6 km hero path. That gives a speed step every ~0.44 s, with path acceleration spikes up to ~2,900 m/s². The jets surged along their path.
+3. Smaller issues: up-vector and FOV smoothing were not frame-rate independent, damping had an 8 ms dt floor, and shot timing used the post-increment timeline time while the jets were posed at the pre-increment time.
 
-Frame pacing on the Mac is uneven enough to trigger (1). In Chrome at `?perf`, 2–40% of frames ran more than 1.5× the median frame time, with frame-time P99 of 17–50 ms.
+Frame pacing on the Mac is uneven enough to trigger (1). In Chrome at `?perf`, 2 to 40% of frames ran more than 1.5× the median frame time, with frame-time P99 of 17 to 50 ms.
 
 ## Fix (camera and timing only)
 - `src/choreography/CameraDirector.ts`:
@@ -32,4 +32,4 @@ Frame pacing on the Mac is uneven enough to trigger (1). In Chrome at `?perf`, 2
 | auto: cobra orbit | 18× | 1.01× |
 
 ## Not changed (updated: ambient speed shake dialled back)
-The camera shake previously had an always-on speed component of `speedIntensity × 0.13 m` at 7–13 Hz during playback (~±4–5 px of constant buzz on external views, separate from explosion shake). That ambient speed shake has now been dialled back from `0.13` to `0.04` (`speedIntensity × 0.04 m`, a subtle micro-buzz) while keeping explosion/shockwave shake (`cameraShake × 2.25 m`) unchanged.
+The camera shake previously had an always-on speed component of `speedIntensity × 0.13 m` at 7 to 13 Hz during playback (~±4 to 5 px of constant buzz on external views, separate from explosion shake). That ambient speed shake has now been dialled back from `0.13` to `0.04` (`speedIntensity × 0.04 m`, a subtle micro-buzz) while keeping explosion and shockwave shake (`cameraShake × 2.25 m`) unchanged.
